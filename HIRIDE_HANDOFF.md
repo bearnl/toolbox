@@ -3916,3 +3916,150 @@ reported a damaged PDF and one a truncated `.aux` ("File ended while scanning us
 \@writefile"). Build in local scratch (`latexmk -outdir=<scratch>`) and copy the finished PDF
 into `build/`. The paper stays at 16 pages with every float on its previous page; three rounds of
 tightening recovered the lines this round added.
+
+### 14.28 2026-11-28, paper 3 audited against paper 2; ten corrections to paper 2
+
+**The audit.** Paper 3 (`papers/paper3/main.tex`, commit 915a1e7) was audited claim by claim
+against the paper 2 manuscript, its result files, both handoffs and `siamese.py`: four lenses,
+each re-checked by an independent skeptic, then a completeness pass. 180 findings, none refuted
+(104 confirmed, 76 confirmed with a correction), 36 added. Reports are in
+`hiride2-results/paper3-audit/` (`paper3_audit_digest.md`, `paper3_audit_full.md`,
+`audit_final.json`). Paper 3's own experiments cannot be reported as they stand; see
+`PAPER_HANDOFF.md` and the audit for why (depth input is a distance band with no person mask and
+median overlap 0.0 with the person on first-session frames, model selected on the test
+identities, mAP with a chance level of 57.0 %, depth and colour not on one pipeline).
+
+**Corrections to paper 2 found on the way (papers e5324f1, the single commit of that day, on top
+of d3b666c, which commits the state of 18 to 23 September; e5324f1 replaced f856a2a).** Each was checked at source and then by two independent reviews
+(`hiride2-results/paper3-audit/paper2_fix_check.json`). No result, interval or conclusion
+changed; the abstract is unchanged (248 words); 16 pages, every float on its previous page.
+
+1. **74 % is NOT a rate of clipped bodies. Do not reintroduce it** (this handoff still says so at
+   lines 83, 314, 2825, 2830; those are superseded). 74 % = 1 − 2,933/11,446, the share of all
+   Walking frames that are not eligible full-body frames. Measured: 5,642 of 11,446 Walking frames
+   eligible (49.3 %); of those 47.8 % touch the bottom row and 52.0 % are full-body, so 48 % of
+   the frames analysed cut off part of the body. The bottom-row rate over all 11,446 frames was
+   never measured. "Most walking frames show a clipped body" became "about half of the test
+   frames".
+2. **Munaro et al.'s point-cloud matching does not use colour** (ICRA 2014, Fig. 1 caption;
+   Table I, Test-Walking: Skeleton 21.1 / 39.3, PCM+Skeleton 27.4 / 42.9). §14.20 and the
+   checklist called 42.9 % colour-based on the strength of the "RGB-D" label in Haque et al.'s
+   table. Now quoted as depth-only in Related Work. Not added as a row of Table VI: one row costs
+   a page (see the layout note). 50.0 % remains the highest published value.
+3. **Ground plane.** "Could be read for only 0.5 % of frames" implied a dataset defect; it was the
+   `sibling()` file-name bug (§13.16). Now "Our software loaded the ground-plane estimates for
+   only 0.5 % of frames" and "Where the ground plane was not loaded, the vertical axis of the
+   camera serves as the vertical direction".
+4. **Table V printed population SDs** (`frame_acc_sd` in `stats_final.json` is ddof=0); Tables II
+   to IV print sample SDs. Now 1.10, 1.57, 2.08, 1.53, 1.49, 1.65. Its last row is labelled
+   "no augmentation".
+5. **Surface normals: 13.0 → 6.7 %, not 13.7 → 6.4 %** (§12.2's table and §14.19 are superseded).
+   Cells `scale_removed/f10` and `scale_removed/f10/nrm`, five seeds; both use the median of 10
+   neighbouring frames as input, which the row now says.
+6. **Scratch CNN, improved configuration:** inputs span 17.9–19.9 % (re-centred person 19.85), and
+   the 2-bit input was never run for it.
+7. **Two anthropometric single-frame values are both right:** 19.0 / 28.1 % from
+   `hiride_metric_floor.py`, 18.8 / 28.9 % from `hiride_sequence.py`, which refits the forest with
+   each CNN seed and, with full-body selection, also restricts the training frames (+0.8 pp).
+   The text now says so.
+8. **"Approximately 65 frames per person"** is the training count under cross-recording (1,820/28);
+   the Still recordings hold about 140 per person.
+9. **Clothing:** the dataset says most subjects are dressed differently; "mostly in different
+   clothing" at the two dataset descriptions, the Discussion and the Conclusion (not the abstract).
+10. **The improved configuration also mirrors training images** (`_aug`, p = 0.5); "random shifts"
+    became "augmentation" after the definition.
+Also: excluded Training frames are 22.5 %, not 22 %.
+
+**Checked and left unchanged.** Stature SD between people: 105 mm (slope analysis) against 97 mm
+in `metric_check.json` (another estimator). Hafner et al.'s co-author is printed "Bhuyian" in the
+article. ConvNeXt pages follow the IEEE record.
+
+**Open for paper 2.** (1) RESOLVED the same day, see §14.29: the depth-range values 13.9, 14.3
+and 11.4 % in Table VII had no surviving run anywhere and were re-measured as wave 26. (2) Table VI could carry Munaro's PCM+Skeleton row if two lines are
+freed elsewhere (author's choice). (3) `build/latex_source.zip` dates from 16 September and must
+be regenerated before upload. (4) Ethics statement, as before.
+
+**Layout note.** The manuscript has zero slack: the reference heading sits on the last lines of
+page 15, and bibliography entry [44] moves to page 17 as a unit if one line is added anywhere on
+pages 3 to 15. Make every edit line-neutral and rebuild before judging it.
+
+### 14.29 2026-11-28, wave 26: the depth range around the person re-measured; plates; access to Nibi
+
+**Why.** Table VII of the manuscript quoted 13.9, 14.3 and 11.4 % for narrowing the depth range
+from 6,000 to 300 mm (§11.1c, §12.2). No run with a narrowed range survived: none in the live
+runs folder, none in the three archived tarballs, all 536 live runs that record the setting had
+6000.0, and no job log mentioned the option. Cause: before fd62aa7 (20 August) the file name had
+no `_slab` token, so the sweep of 18 to 19 August was written onto the names of the reference
+cells. The middle width was never recorded.
+
+**Wave 26** (`make_runs.py --wave 26`, `submit_wave26.sh`, toolbox 0fd04ec lineage): cross-session,
+depth, normalised person, baseline configuration, `--depth-slab-mm` 1200 / 600 / 300, five seeds,
+single frames, every line `--skip-existing`. Jobs 28968872 (15 cells, all COMPLETED, 2 to 5 min
+each, about 0.8 GPU-hours) and 28968873 (analysis). Reviewed before submission by two independent
+passes: file names and statistics keys cannot collide with the reference, and the defaults equal
+those of the reference cell. Environment unchanged since the reference cells were written (venv
+of 19 August, TensorFlow 2.15.1).
+
+| range | mean of 5 seeds | SD (n-1) | interval over people | difference from 6,000 mm, same frames |
+|---|---|---|---|---|
+| 6,000 mm (reference) | 13.62 % | 1.49 | [9.7, 17.8] | |
+| 1,200 mm | 14.48 % | 3.56 | [10.4, 18.9] | +0.86 pp [-2.2, +4.0] |
+| 600 mm | 12.10 % | 2.50 | [8.5, 16.1] | -1.52 pp [-5.3, +2.1] |
+| 300 mm | 12.45 % | 1.45 | [9.2, 16.0] | -1.17 pp [-4.5, +2.1] |
+
+No narrowed range improved accuracy; every paired interval includes zero, also when the variance
+between seeds is added. The whole +0.86 pp at 1,200 mm comes from one seed (+7.37 pp). Files:
+`wave26_paired.json` (from `hiride_w26_paired.py`, the pairing on identical test frames with the
+joint bootstrap) and `stats_wave26.json` (201 cells: the 198 of `stats_final.json`, identical
+field for field, plus three), both in `$SCRATCH/hiride2/results` and copied to `hiride2-results/`.
+**`stats_final.json` was NOT replaced.**
+
+**Manuscript (papers e5324f1).** The row now reads "For single frames, narrowing the depth range
+from 6,000 to 1,200, 600 and 300 mm, which increases contrast, gave 14.5, 12.1 and 12.4 % against
+13.6 %, and every paired difference had an interval that included zero". "For single frames"
+is needed because the row's first sentence is about inputs formed from ten frames (reference
+13.0 %). The clause "consistent with batch normalisation compensating for a linear rescaling of
+the input" is gone: the option rescales only the valid person pixels about the person's median by
+6000/width and clips them; background and invalid pixels do not change (`hiride_train.py`
+295-312), so the input as a whole is not linearly rescaled.
+
+**Not done, deliberately.** (1) A same-batch re-run of the reference into a separate folder: needed
+only before claiming a DIFFERENCE from 6,000 mm, and the result is a null. (2) A block hold-out
+version of the sweep (15 more cells): optional; within a session depth precision does matter
+(43.1 against 33.6 %), so the row must stay scoped to the cross-session protocol. (3) The share of
+person pixels clipped at 300 mm was not measured (window of 150 mm either side of the median
+against a median body extent of 419 mm), so the manuscript does not mention clipping.
+
+**Before any figure regeneration from a statistics file that contains wave 26:** `fig_bits` in
+`hiride_figures.py` selects cells by `base_condition == "scale_removed"`, which the three new
+cells share; it keeps the reference today only by a tie-break. Exclude `/slab` conditions first.
+Also noted by the pre-flight review and not fixed: `run_tag` has no token for
+`--depth-encoding depth_sil`, and `--skip-existing` tests only that the json exists.
+
+**Background plates (`plates_meta.json`, read on Nibi).** Pixels never seen without the person:
+Still median 1.88 %, max 8.21 %; Training and Walking 0 % in every recording. With depth pixels
+never observed with a valid value: Still median 21.28 % (max 29.38), Walking 10.70 % (15.92),
+Training 6.66 % (8.29). All are filled from the global plate, the per-pixel median over ALL
+recordings of both rooms; 1.17 % of the global depth plate has no value in any recording and
+takes the plate's own median depth (`hiride_train.py` 641-653). The comment in
+`hiride_plates.py` that "BIWI is one room with a fixed camera" is wrong for the second session.
+The manuscript's definition of the background plate no longer says that no outline of the person
+remains; it states the fill with 2 % and 21 %. The 38.6 % cross-recording result is tested on
+Walking plates, which have no person-shaped fill.
+
+**Reference cell check.** Seeds 1 and 2 of the 6,000 mm reference both score 709 of 5,642. They
+are different runs: their predictions differ on 5,522 frames.
+
+**Access to Nibi from the agent (author's decision, 2026-11-28).** The agent may connect itself.
+A background master connection with keep-alives survives; one opened as an interactive session
+or without keep-alives dropped twice within the hour. Recipe, run in a visible terminal tab:
+an askpass helper that answers only the Duo prompt with option 1 (the author approves the push),
+then `SSH_ASKPASS_REQUIRE=force SSH_ASKPASS=<helper> ssh -M -S ~/.ssh/cm-nibi -o ControlPersist=6h
+-o ServerAliveInterval=30 -o ServerAliveCountMax=6 -f -N nibi.alliancecan.ca`, and every command
+through `ssh -S ~/.ssh/cm-nibi nibi.alliancecan.ca ...`. The author wants every command and its
+output visible in the terminal panel. The rule that every batch states its cells and GPU-hours
+before submission stands.
+
+**Paper 3.** Plan and implementation spec are in `hiride2-results/paper3-audit/`
+(`paper3_design_panel.json`, `paper3_code_spec.json`): identity-disjoint re-identification built on
+this pipeline with new `hiride3_*` files only, results under `$SCRATCH/hiride3`.

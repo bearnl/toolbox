@@ -550,11 +550,44 @@ WAVE25 = dict(
 )
 
 
+# Wave 26 -- THE DEPTH RANGE AROUND THE PERSON, as cells that can be quoted.
+# The manuscript (Table VII, "a narrower depth range around the person") gave
+# 13.9, 14.3 and 11.4 % for narrowing the range from 6,000 to 300 mm. Those
+# three values came from an ad hoc sweep on 18-19 August 2026 that was never a
+# wave: on 28 November 2026 no run file with a narrowed range existed in the
+# live runs folder or in any archived tarball, all 536 live runs that record
+# the setting had 6000.0, and no job log mentioned the option (handoff 14.29).
+# The values also predate the re-runs that replaced other cells, and the middle
+# width was never recorded. This wave re-measures the row.
+#
+# What varies: --depth-slab-mm only. It rescales a window of that width,
+# centred on the person's median depth, onto the full input range (gain
+# 6000/width: 5x at 1,200 mm, 10x at 600 mm, 20x at 300 mm) and clips what
+# falls outside; the person mask, the crop and every other step are those of
+# the normalised person. The person's own depth extent (p99-p1) has a median
+# of 419 mm, so 1,200 and 600 mm contain the body and 300 mm clips part of it.
+# Everything else is the baseline configuration of the mechanism table (gap
+# head, no augmentation, 16 bits, one frame), cross-session, depth, so the
+# reference is the existing normalised-person cell (13.62 %, five seeds) and
+# the three new cells sit in the same table.
+#
+# 3 widths x 5 seeds = 15 cells, 2-6 min each on a 1g.10gb slice, at most
+# 1.5 GPU-hours. run_tag() appends _slab<mm> for any width below 6,000 and
+# hiride_keys appends /slab<mm> to the condition, so these cells cannot share
+# a file name or a statistics group with the reference. Every line carries
+# --skip-existing.
+WAVE26 = dict(
+    policy="R4_cross_session",
+    slabs=[1200, 600, 300],
+    seeds=[0, 1, 2, 3, 4],
+)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wave", type=int, default=2,
                     choices=(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
-                             19, 20, 21, 22, 23, 24, 25))
+                             19, 20, 21, 22, 23, 24, 25, 26))
     ap.add_argument("--scratch", action="store_true", help="wave 4: ConvNeXt from scratch")
     ap.add_argument("--control-seeds", type=int, default=3)
     args = ap.parse_args()
@@ -638,6 +671,12 @@ def main():
                     lines.append(f"--policy {policy} --modality {mod} --arch alexnet "
                                  f"--condition {cond} --seed {seed} {flags} "
                                  f"{WAVE15['extra']} {extra}".strip())
+    elif args.wave == 26:
+        for slab in WAVE26["slabs"]:
+            for seed in WAVE26["seeds"]:
+                lines.append(f"--policy {WAVE26['policy']} --modality depth --arch alexnet "
+                             f"--condition scale_removed --depth-slab-mm {slab} "
+                             f"--seed {seed} --skip-existing")
     elif args.wave == 25:
         for policy, extra in WAVE25["policies"]:
             for cond, mod, rungs in WAVE25["cells"]:
