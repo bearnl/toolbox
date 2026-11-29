@@ -1,0 +1,24 @@
+#!/bin/bash
+# Paper 3: one line of the run list per array task (see paper3.py).
+#   mkdir -p $SCRATCH/paper3/logs
+#   python paper3.py runs > $SCRATCH/paper3/runs.txt
+#   sbatch --array=1-$(wc -l < $SCRATCH/paper3/runs.txt) \
+#          --output=$SCRATCH/paper3/logs/%x_%A_%a.out run_paper3.slurm
+#SBATCH --job-name=p3
+#SBATCH --account=def-czarnuch_gpu
+#SBATCH --gres=gpu:nvidia_h100_80gb_hbm3_1g.10gb:1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=64000M
+#SBATCH --time=3:00:00
+#SBATCH --output=/scratch/%u/paper3/logs/%x_%A_%a.out
+set -euo pipefail
+module purge
+module load StdEnv/2023 python/3.11 cuda cudnn
+source "$HOME/venvs/venv311/bin/activate"
+cd "$HOME/projects/def-czarnuch/chenzz/toolbox"
+RUNS="${RUNS:-$SCRATCH/paper3/runs.txt}"
+LINE="$(sed -n "${SLURM_ARRAY_TASK_ID}p" "$RUNS")"
+[ -n "$LINE" ] || { echo "no line ${SLURM_ARRAY_TASK_ID} in $RUNS"; exit 1; }
+echo "[task ${SLURM_ARRAY_TASK_ID}] $LINE"
+# shellcheck disable=SC2086
+python -u paper3.py train --prep "$SCRATCH/hiride2/prep" --out "$SCRATCH/paper3/runs" $LINE
