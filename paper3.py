@@ -16,6 +16,7 @@ On Nibi, from ~/projects/def-czarnuch/chenzz/toolbox:
     python paper3.py table --out $SCRATCH/paper3/runs --E <E>  # results and colour minus depth
     python paper3.py folds --out $SCRATCH/paper3/runs --E <E>  # two-session training
     python paper3.py reject --out $SCRATCH/paper3/runs --E <E> # rejection of people never enrolled
+    python paper3.py pairs --out $SCRATCH/paper3/runs --E <E>  # verification on random pairs
 table, folds and reject also take --prep $SCRATCH/hiride2/prep with:
     --unit window | recording   decide over 25 probe frames (an incomplete last window is
                                 dropped) or over the whole recording, by averaging the scores
@@ -782,6 +783,97 @@ def cmd_reject(a):
                  dict(E=a.E, setting=setting(a), rule=a.rule, folds=a.folds, rows=rows))
 
 
+N_PAIRS = 10000          # same-person pairs, and as many different-person pairs, per protocol
+N_PAIR_BOOT = 1000
+
+
+def weighted_auroc(pos, wpos, neg, wneg):
+    """AUROC with a weight per score (people drawn several times in a bootstrap count several times)."""
+    o = np.argsort(neg, kind="stable")
+    neg, wneg = neg[o], wneg[o]
+    cum = np.concatenate([[0.0], np.cumsum(wneg)])
+    below = cum[np.searchsorted(neg, pos, side="left")]
+    equal = cum[np.searchsorted(neg, pos, side="right")] - below
+    return float((wpos * (below + 0.5 * equal)).sum() / (wpos.sum() * wneg.sum()))
+
+
+def eer(pos, neg):
+    """Equal error rate: where the share of different-person pairs accepted equals the share of
+    same-person pairs rejected (thresholds at 2,001 quantiles of all scores)."""
+    t = np.quantile(np.concatenate([pos, neg]), np.linspace(0, 1, 2001))
+    far = (neg[None, :] >= t[:, None]).mean(1)
+    frr = (pos[None, :] < t[:, None]).mean(1)
+    i = int(np.argmin(np.abs(far - frr)))
+    return float((far[i] + frr[i]) / 2)
+
+
+def draw_pairs(e, gseq, pseq, rng):
+    """Random pairs of an enrolment image and a probe image: N_PAIRS of the same person and
+    N_PAIRS of two different people, chosen uniformly over people and then over frames."""
+    P = np.array(sorted(set(e["subject"][e["seq"] == pseq].tolist())))
+    gi = [np.where((e["seq"] == gseq) & (e["subject"] == s))[0] for s in P]
+    pi = [np.where((e["seq"] == pseq) & (e["subject"] == s))[0] for s in P]
+    c = rng.integers(0, len(P), N_PAIRS)                       # the person of each same-person pair
+    a = rng.integers(0, len(P), N_PAIRS)                       # two different people per other pair
+    b = (a + rng.integers(1, len(P), N_PAIRS)) % len(P)
+    same = np.array([[rng.choice(gi[i]), rng.choice(pi[i])] for i in c])
+    diff = np.array([[rng.choice(gi[i]), rng.choice(pi[j])] for i, j in zip(a, b)])
+    return P, same, c, diff, a, b
+
+
+def cmd_pairs(a):
+    """Verification on random pairs: is an enrolment image and a probe image the same person?
+    The same pairs (fixed seed, chosen by manifest row) are scored for every network. Reported:
+    AUROC of same-person against different-person similarities, with a 95% interval from
+    resampling people (seeds averaged in every replicate), the equal error rate, and colour
+    minus depth in AUROC on identical pairs."""
+    cells = {k: v for k, v in cells_main(a).items() if k[2] == NET}
+    rows, boots = [], {}
+    for (mod, cond, how), files in sorted(cells.items()):
+        for name in ("same", "cross"):
+            gseq, pseq = PROTOCOLS[name]
+            aucs, eers, per_seed = [], [], []
+            for seed in sorted(files):
+                e = load_emb(files[seed])
+                F = e["feats"].astype(np.float32)
+                F /= np.maximum(np.linalg.norm(F, axis=1, keepdims=True), 1e-12)
+                P, same, ps, diff, da, db = draw_pairs(e, gseq, pseq, np.random.default_rng(0))
+                gs = (F[same[:, 0]] * F[same[:, 1]]).sum(1)
+                ds = (F[diff[:, 0]] * F[diff[:, 1]]).sum(1)
+                aucs.append(auroc(gs, ds)); eers.append(eer(gs, ds))
+                per_seed.append((gs, ps, ds, da, db))
+            rng = np.random.default_rng(1)
+            reps = []
+            for _ in range(N_PAIR_BOOT):     # resample people; a pair counts as often as its people
+                c = np.bincount(rng.integers(0, len(P), len(P)), minlength=len(P)).astype(float)
+                reps.append(np.mean([weighted_auroc(gs, c[gp], ds, c[d1] * c[d2])
+                                     for gs, gp, ds, d1, d2 in per_seed]))
+            reps = np.array(reps)
+            boots[(mod, cond, name)] = reps
+            rows.append(dict(modality=mod, input=cond, protocol=name, seeds=sorted(files),
+                             auroc=float(np.mean(aucs)), lo=float(np.percentile(reps, 2.5)),
+                             hi=float(np.percentile(reps, 97.5)), eer=float(np.mean(eers)),
+                             accuracy_at_eer=float(1 - np.mean(eers)), auroc_per_seed=aucs))
+    print(f"random pairs: {N_PAIRS} same-person and {N_PAIRS} different-person pairs per protocol, "
+          f"enrolment image against probe image")
+    print(f"{'modality':8s} {'input':16s} {'protocol':8s} AUROC [95% interval]   EER    accuracy at EER")
+    for r in rows:
+        print(f"{r['modality']:8s} {r['input']:16s} {r['protocol']:8s} {r['auroc']:.3f} [{r['lo']:.3f}, "
+              f"{r['hi']:.3f}]   {100 * r['eer']:4.1f}%  {100 * r['accuracy_at_eer']:5.1f}%")
+    diffs = []
+    for (mod, cond, name), reps in sorted(boots.items()):
+        if mod != "rgb" or ("depth", cond, name) not in boots:
+            continue
+        d = reps - boots[("depth", cond, name)]
+        r_c = [r for r in rows if (r["modality"], r["input"], r["protocol"]) == ("rgb", cond, name)][0]
+        r_d = [r for r in rows if (r["modality"], r["input"], r["protocol"]) == ("depth", cond, name)][0]
+        diffs.append(dict(input=cond, protocol=name, diff=r_c["auroc"] - r_d["auroc"],
+                          lo=float(np.percentile(d, 2.5)), hi=float(np.percentile(d, 97.5))))
+        print(f"colour minus depth, AUROC, {cond}, {name}: {diffs[-1]['diff']:+.3f} "
+              f"[{diffs[-1]['lo']:+.3f}, {diffs[-1]['hi']:+.3f}]")
+    write_result(a.out, f"pairs_E{a.E}", dict(E=a.E, n_pairs=N_PAIRS, rows=rows, colour_minus_depth=diffs))
+
+
 # ----------------------------------------------------------------------------- run list
 
 def run_lines(group="all"):
@@ -835,6 +927,9 @@ def main(argv=None):
     t.add_argument("--no-mixed", dest="mixed", action="store_false", help="float32 (for CPU tests)")
     p = sub.add_parser("pilot")
     p.add_argument("--out", required=True)
+    p = sub.add_parser("pairs", help="verification on random pairs of an enrolment and a probe image")
+    p.add_argument("--out", required=True)
+    p.add_argument("--E", type=int, required=True, choices=CKPTS)
     for name in ("table", "folds", "reject"):
         p = sub.add_parser(name)
         p.add_argument("--out", required=True)
@@ -865,7 +960,8 @@ def main(argv=None):
             sys.exit("error: --mask-source rgbseg is for colour inputs that use the person mask")
         train(a)
     else:
-        {"pilot": cmd_pilot, "table": cmd_table, "folds": cmd_folds, "reject": cmd_reject}[a.cmd](a)
+        {"pilot": cmd_pilot, "table": cmd_table, "folds": cmd_folds, "reject": cmd_reject,
+         "pairs": cmd_pairs}[a.cmd](a)
 
 
 if __name__ == "__main__":

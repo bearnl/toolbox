@@ -240,6 +240,28 @@ def main():
         check("run list: 15 colour-mask runs", len(paper3.run_lines("rgbmask")) == 15)
         check("run list: 20 cohort runs", len(paper3.run_lines("cohort")) == 20)
         check("run list: 40 runs of the 43-person arm", len(paper3.run_lines("folds43")) == 40)
+        rng = np.random.default_rng(3)
+        p_, n_ = rng.normal(1, 1, 300), rng.normal(0, 1, 400)
+        check("weighted AUROC with unit weights equals AUROC; EER of identical scores is 0.5",
+              abs(paper3.weighted_auroc(p_, np.ones(300), n_, np.ones(400)) - paper3.auroc(p_, n_)) < 1e-12
+              and abs(paper3.eer(np.zeros(50), np.zeros(50)) - 0.5) < 1e-9)
+        paper3.N_PAIRS, paper3.N_PAIR_BOOT = 600, 40
+        e1 = paper3.load_emb(os.path.join(out, "emb_main_depth_full_random_s0_e2.npz"))
+        e2 = paper3.load_emb(os.path.join(out, "emb_main_rgb_scale_removed_random_s1_e2.npz"))
+        d1 = paper3.draw_pairs(e1, "Training", "Testing/Walking", np.random.default_rng(0))
+        d2 = paper3.draw_pairs(e2, "Training", "Testing/Walking", np.random.default_rng(0))
+        check("random pairs: the same image pairs for every network; same-person pairs share a person, "
+              "the others never do",
+              all(np.array_equal(x, y) for x, y in zip(d1, d2))
+              and all(e1["subject"][i] == e1["subject"][j] for i, j in d1[1])
+              and all(e1["subject"][i] != e1["subject"][j] for i, j in d1[3]))
+        paper3.main(["pairs", "--out", out, "--E", "2"])
+        pr = latest("pairs_E2")
+        rows_p = {(r["modality"], r["input"], r["protocol"]): r for r in pr["rows"]}
+        check("pairs: 9 trained cells x 2 protocols, AUROC in [0, 1] inside its interval, colour minus depth "
+              "for the 3 inputs both modalities have, and the identity-coded synthetic full frame verified",
+              len(pr["rows"]) == 18 and all(0 <= r["lo"] <= r["hi"] <= 1 and 0 <= r["eer"] <= 0.6 for r in pr["rows"])
+              and len(pr["colour_minus_depth"]) == 6 and rows_p[("depth", "full", "same")]["auroc"] > 0.9)
         A3 = paper3.training_people(man, keep, argparse.Namespace(kind="fold", fold=0, arm="two22"))
         train22 = paper3.people(man)[0]
         m = int(np.median([sum(map(len, A2[s])) for s in A2]))
