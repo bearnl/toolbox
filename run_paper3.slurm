@@ -1,8 +1,10 @@
 #!/bin/bash
 # Paper 3: one line of the run list per array task (see paper3.py).
 #   mkdir -p $SCRATCH/paper3/logs
-#   python paper3.py runs > $SCRATCH/paper3/runs.txt
-#   sbatch --array=1-$(wc -l < $SCRATCH/paper3/runs.txt) \
+#   for g in all inputs rgbmask folds folds43; do python paper3.py runs $g --net siamese; done \
+#       > $SCRATCH/paper3/runs_siamese.txt
+#   sbatch --array=1-$(wc -l < $SCRATCH/paper3/runs_siamese.txt) \
+#          --export=ALL,RUNS=$SCRATCH/paper3/runs_siamese.txt \
 #          --output=$SCRATCH/paper3/logs/%x_%A_%a.out run_paper3.slurm
 #SBATCH --job-name=p3
 #SBATCH --account=def-czarnuch_gpu

@@ -82,17 +82,19 @@ def tiny_backbone(input_shape, n_classes, pretrained=True, head="gap"):
     return tf.keras.Model(inp, out)
 
 
-def train(prep, out, line):
+def train(prep, out, line, net="triplet"):
     paper3.main(["train", "--prep", prep, "--out", out, "--no-mixed", "--init", "random",
-                 "--epochs", "2", "--ckpts", "1,2"] + line.split())
+                 "--epochs", "2", "--ckpts", "1,2", "--net", net] + line.split())
 
 
 def main():
+    import tensorflow as tf
     import hiride_train
     hiride_train.build_convnext = tiny_backbone
     paper3.CKPTS = (1, 2)
     paper3.NET = "random"
     paper3.WINDOW = 4
+    paper3.N_OPEN_BOOT = 200
     check("validation folds of 22 have sizes 5, 5, 4, 4, 4",
           [len(f) for f in paper3.val_folds([f"{p:03d}" for p in range(22)])] == [5, 5, 4, 4, 4])
     G = np.array([[1, 0], [0, 1], [1, 0]], np.float32)
@@ -100,14 +102,102 @@ def main():
     check("a tie with another person ranks the true person second", list(r) == [2])
     check("AUROC: 1 when every enrolled score is higher, 0.5 for ties, 0 when all are lower",
           paper3.auroc([2, 3], [1]) == 1.0 and paper3.auroc([1], [1]) == 0.5 and paper3.auroc([0], [1, 2]) == 0.0)
-    lines = paper3.run_lines()
+    G2, P2 = np.array([[1, 0], [0, 1]], np.float32), np.array([[0.8, 0.6]], np.float32)
+    head = (np.array([-1.0, -10.0], np.float32), 0.5)
+    _, S2 = paper3.scores(G2, np.array(["a", "b"]), P2, head)
+    check("Siamese scoring: the head on |probe - prototype| (-6.2 + 0.5 and -4.8 + 0.5), which can rank "
+          "otherwise than the cosine",
+          np.allclose(S2, [[-5.7, -4.3]]) and list(paper3.ranks(G2, np.array(["a", "b"]), P2, np.array(["a"]))) == [1]
+          and list(paper3.ranks(G2, np.array(["a", "b"]), P2, np.array(["a"]), head)) == [2])
+    rng = np.random.default_rng(5)
+    f = rng.normal(size=(12, paper3.DIM)).astype(np.float32)
+    y = np.repeat(np.arange(3), 4).astype(np.int32)
+    hd = tf.keras.layers.Dense(1, bias_initializer=tf.keras.initializers.Constant(0.3))
+    hd.build((None, paper3.DIM))
+    got = float(paper3.pair_loss(tf.constant(f), tf.constant(y), hd))
+    w, b = hd.kernel.numpy()[:, 0], float(hd.bias.numpy()[0])
+    fn = f / np.linalg.norm(f, axis=1, keepdims=True)
+    pos, neg = [], []
+    for i in range(12):
+        for j in range(i + 1, 12):
+            z = float(np.abs(fn[i] - fn[j]) @ w + b)
+            t = float(y[i] == y[j])
+            (pos if t else neg).append(max(z, 0.0) - z * t + np.log1p(np.exp(-abs(z))))
+    check("pair loss: binary cross-entropy of the head on |f1 - f2| over the 18 same-person and 48 "
+          "different-person pairs i < j, the two means weighted equally",
+          len(pos) == 18 and len(neg) == 48 and abs(got - 0.5 * (np.mean(pos) + np.mean(neg))) < 1e-4)
+    got = float(paper3.pair_loss(tf.constant(f), tf.constant(y), None))
+    pos, neg = [], []
+    for i in range(12):
+        for j in range(i + 1, 12):
+            z = 10.0 * (float(fn[i] @ fn[j]) - 0.35)
+            t = float(y[i] == y[j])
+            (pos if t else neg).append(max(z, 0.0) - z * t + np.log1p(np.exp(-abs(z))))
+    check("pairbce loss: without a head, binary cross-entropy of 10 (cos - 0.35) over the same 18 and 48 pairs, "
+          "the two means weighted equally",
+          paper3.PAIR_S == 10.0 and paper3.PAIR_COS == 0.35 and abs(got - 0.5 * (np.mean(pos) + np.mean(neg))) < 1e-4)
+    base3 = rng.normal(size=(3, paper3.DIM))
+    base3[1] = base3[0] + 0.3 * rng.normal(size=paper3.DIM)
+    fc = (base3[y] + 1.2 * rng.normal(size=(12, paper3.DIM))).astype(np.float32)
+    got = float(paper3.contrastive(tf.constant(fc), tf.constant(y)))
+    nc = fc / np.linalg.norm(fc, axis=1, keepdims=True)
+    dc = 1.0 - nc @ nc.T
+    same = y[:, None] == y[None, :]
+    pull = np.maximum(np.where(same, dc, -1e9).max(1) - 0.5, 0)
+    push = np.maximum(0.8 - np.where(same, 1e9, dc).min(1), 0)
+    check("contrastive loss: per image, its farthest same-person image beyond cosine distance 0.5 and its nearest "
+          "different-person image within 0.8, averaged; margins 0.15 on either side of 1 - 0.35; both terms act here",
+          abs(paper3.POS_MARGIN - 0.5) < 1e-12 and abs(paper3.NEG_MARGIN - 0.8) < 1e-12
+          and pull.sum() > 0 and push.sum() > 0 and abs(got - float(np.mean(pull + push))) < 1e-4)
+    sm, sh, _ = paper3.build(1, 32, 3, pretrained=False, net="siamese")
+    k0 = sh.kernel.numpy()[:, 0].copy()
+    mixed = np.linspace(-1, 1, paper3.DIM, dtype=np.float32)
+    sh.kernel.assign(mixed[:, None])
+    paper3.keep_distance(sh)
+    check("Siamese head: its weights start at or below 0, and the projection after each update sets every "
+          "positive weight to 0 and keeps the others",
+          (k0 <= 0).all() and (k0 < 0).any() and np.array_equal(sh.kernel.numpy()[:, 0], np.minimum(mixed, 0)))
+    tm, _, _ = paper3.build(1, 32, 3, pretrained=False, net="triplet")
+    xb = rng.normal(size=(12, 32, 32, 1)).astype(np.float32) + 5.0
+    so, to = sm(xb, training=True), tm(xb, training=True)
+    fb = so[1].numpy()
+    bn = sm.get_layer("bn")
+    check("Siamese branch: batch normalisation without shift or scale, so in training every matching feature "
+          "has zero mean over the batch; it has no trainable weight (the triplet's BNNeck has one more, its "
+          "scale); both networks give [features, matching features, logits of the 3 training people]",
+          np.abs(fb.mean(0)).max() < 1e-4 and not bn.center and not bn.scale
+          and len(sm.trainable_variables) == len(tm.trainable_variables) - 1
+          and [tuple(o.shape) for o in so] == [tuple(o.shape) for o in to] == [(12, paper3.DIM), (12, paper3.DIM), (12, 3)])
+    built = [paper3.build(1, 32, 3, pretrained=False, net=n) for n in ("pairbce", "contrastive")]
+    check("pairbce and contrastive: the triplet network's layers (BNNeck, same trainable weights) and no head",
+          all(h is None and m.get_layer("bnneck").scale and len(m.trainable_variables) == len(tm.trainable_variables)
+              for m, h, _ in built))
+    splits = [(np.array([5.0, 5.0]), np.array([0, 0]), np.array([3.0]), np.array([True]), np.array([1])),
+              (np.array([1.0, 2.0]), np.array([1, 1]), np.array([3.0, 0.5]), np.array([True, True]), np.array([0, 0]))]
+    prep_ = paper3.held_out(splits)
+    t1, f1 = paper3.open_rates(prep_, 0.5, np.ones(2))
+    t2, f2 = paper3.open_rates(prep_, 0.5, np.array([2.0, 1.0]))
+    t3, f3 = paper3.open_rates(prep_, 0.5, np.array([0.0, 1.0]))
+    check("open-set threshold: each split's from the other split's never-enrolled probes, never its own "
+          "(TPIR 1/3, FPIR 1/2); people weighted as drawn (TPIR 1/5, FPIR 4/6); a split whose held-out "
+          "people all have weight 0 is left out, and an FPIR with no probe left is unknown",
+          abs(t1 - 1 / 3) < 1e-12 and abs(f1 - 0.5) < 1e-12 and abs(t2 - 0.2) < 1e-12
+          and abs(f2 - 4 / 6) < 1e-12 and t3 == 1.0 and np.isnan(f3))
+    lines = paper3.run_lines("all", "triplet")
     check("run list: 6 pilot, 20 main, 4 untrained", len(lines) == 30
           and sum("pilot" in l for l in lines) == 6 and sum("--epochs 0" in l for l in lines) == 4)
-    check("fold runs: 2 modalities x 2 arms x 4 folds x 5 seeds = 80", len(paper3.run_lines("folds")) == 80)
-    extra = paper3.run_lines("inputs")
+    check("fold runs: 2 modalities x 2 arms x 4 folds x 5 seeds = 80", len(paper3.run_lines("folds", "triplet")) == 80)
+    extra = paper3.run_lines("inputs", "triplet")
     check("input manipulations: 35 depth and 25 colour runs, no colour silhouette",
           len(extra) == 60 and sum("depth" in l for l in extra) == 35
           and not any("rgb" in l and "silhouette" in l or "rgb" in l and "sil_scaled" in l for l in extra))
+    lists = {n: [l for g in ("all", "inputs", "rgbmask", "folds", "folds43") for l in paper3.run_lines(g, n)]
+             for n in paper3.PAIR_NETS}
+    check("run list of each pair-loss network (siamese, pairbce, contrastive): 26 + 60 + 15 + 80 + 40 = 221 runs, "
+          "none untrained, every one with its --net",
+          set(lists) == {"siamese", "pairbce", "contrastive"}
+          and all(len(L) == 221 and not any("--epochs 0" in l for l in L) and all(l.endswith(f"--net {n}") for l in L)
+                  for n, L in lists.items()))
 
     with tempfile.TemporaryDirectory() as d:
         prep, out = os.path.join(d, "prep"), os.path.join(d, "out")
@@ -142,6 +232,59 @@ def main():
         n_emb = len(glob.glob(os.path.join(out, "emb_*.npz")))
         check(f"every run wrote its embeddings ({n_emb} files, expected 38 + 8 fold runs x 2 + 2 colour-mask "
               f"runs x 2 = 58)", n_emb == 58)
+        for m in ("depth", "rgb"):
+            for k in range(3):
+                train(prep, out, f"--kind pilot --fold {k} --modality {m} --condition scale_removed --seed 0", "siamese")
+            for s in (0, 1):
+                train(prep, out, f"--kind main --modality {m} --condition scale_removed --seed {s}", "siamese")
+        for arm in ("one", "two"):
+            for k in range(4):
+                train(prep, out, f"--kind fold --fold {k} --arm {arm} --modality depth --condition scale_removed "
+                                 f"--seed 0", "siamese")
+        for n in ("pairbce", "contrastive"):
+            for m in ("depth", "rgb"):
+                for k in range(3):
+                    train(prep, out, f"--kind pilot --fold {k} --modality {m} --condition scale_removed --seed 0", n)
+            for s in (0, 1):
+                train(prep, out, f"--kind main --modality depth --condition scale_removed --seed {s}", n)
+        for n in paper3.PAIR_NETS:
+            try:
+                train(prep, out, "--kind main --modality depth --condition full --seed 0 --epochs 0", n)
+                check(f"an untrained {n} run is refused", False)
+            except SystemExit as x:
+                check(f"an untrained {n} run is refused", "no loss of its own" in str(x))
+        s0 = paper3.load_emb(os.path.join(out, "emb_main_depth_scale_removed_random-siamese_s0_e2.npz"))
+        t0 = paper3.load_emb(os.path.join(out, "emb_main_depth_scale_removed_random_s0_e2.npz"))
+        check("a Siamese run writes its own files, embeds the same frames and stores its head at every checkpoint",
+              np.array_equal(s0["rows"], t0["rows"]) and s0["head_w"].shape == (paper3.DIM,) and "head_w" not in t0
+              and "head_b" in paper3.load_emb(os.path.join(out, "emb_main_depth_scale_removed_random-siamese_s0_e1.npz"))
+              and os.path.exists(os.path.join(out, "w_main_depth_scale_removed_random-siamese_s0_e2.weights.h5")))
+        hw = [paper3.load_emb(p)["head_w"] for p in sorted(glob.glob(os.path.join(out, "emb_*-siamese_*.npz")))]
+        check("the Siamese head keeps its weights at or below 0: in every Siamese run at every checkpoint each "
+              "stored head weight is at most 0, and some are below 0",
+              len(hw) > 0 and all((w <= 0).all() and (w < 0).any() for w in hw))
+        own = (("random", "triplet"), ("random-siamese", "pair"), ("random-pairbce", "pair"),
+               ("random-contrastive", "pair"))
+        logs = {n: json.load(open(sorted(glob.glob(os.path.join(out, f"run_main_depth_scale_removed_{n}_s0_*.json")))[-1]))
+                for n, _ in own}
+        check("each network logs its own loss and the identification loss per epoch, and the loss it is trained "
+              "on is their sum",
+              all(len(logs[n][k]) == len(logs[n]["identity"]) == len(logs[n]["epochs"]) == 2 for n, k in own)
+              and "pair" not in logs["random"] and all("triplet" not in logs[n] for n, _ in own[1:])
+              and all(abs(t - u - v) < 1e-5 and v > 0.1 for n, k in own
+                      for t, u, v in zip(logs[n]["epochs"], logs[n][k], logs[n]["identity"])))
+        nh = [paper3.load_emb(p) for n in ("pairbce", "contrastive")
+              for p in sorted(glob.glob(os.path.join(out, f"emb_*_random-{n}_s*_e*.npz")))]
+        check("pairbce and contrastive runs write their own files (6 pilot and 2 main runs x 2 checkpoints each) "
+              "and store no head",
+              len(nh) == 2 * 8 * 2 and not any("head_w" in e for e in nh))
+        from hiride_train import open_shards
+        sw, _, _ = paper3.build(1, S, 22, pretrained=False, net="siamese")
+        sw.load_weights(os.path.join(out, "w_main_depth_scale_removed_random-siamese_s0_e2.weights.h5"))
+        Xs = paper3.load_images(open_shards(prep, "depth"), None, paper3.load_prep(prep)[0], s0["rows"][:16],
+                                argparse.Namespace(modality="depth", condition="scale_removed"), dtype=np.float16)
+        check("the stored Siamese features are the saved network's batch-normalised features, L2-normalised",
+              np.allclose(paper3.embed(paper3.match_features(sw), Xs), s0["feats"][:16].astype(np.float32), atol=1e-2))
         a1 = paper3.load_emb(os.path.join(out, "emb_main_rgb_scale_removed_random_s0_e2.npz"))
         a2 = paper3.load_emb(os.path.join(out, "emb_main_rgb_scale_removed-rgbmask_random_s0_e2.npz"))
         check("the colour-mask run embeds the same frames under its own name, with other features",
@@ -174,6 +317,11 @@ def main():
         res = {os.path.basename(f).split("_2")[0]: json.load(open(f))
                for f in glob.glob(os.path.join(out, "*_20*.json")) if not os.path.basename(f).startswith("run_")}
         check("pilot and table each wrote a result", {"pilot", "table_E2_frame"} <= set(res))
+        pl = res.get("pilot", {})
+        check("pilot: all four networks with their E, and the one that identifies better named",
+              set(pl.get("networks", {})) == {"random", "random-siamese", "random-pairbce", "random-contrastive"}
+              and pl.get("better") in pl.get("networks", {})
+              and all(n["E"] in (1, 2) for n in pl.get("networks", {}).values()))
         t = res.get("table_E2_frame", {})
         rows = t.get("rows", [])
         check("table: 11 cells x 4 protocols, rates within [0, 1]",
@@ -187,6 +335,16 @@ def main():
 
         def latest(prefix):
             return json.load(open(sorted(glob.glob(os.path.join(out, prefix + "_20*.json")))[-1]))
+
+        paper3.main(["table", "--out", out, "--E", "2", "--E-siamese", "2"])
+        ts = latest("table_E2_S2_frame")
+        pmt = ts["pair_minus_triplet"]
+        check("table with the pair-loss networks: 15 cells x 4 protocols; minus triplet for siamese's 2 cells and "
+              "the 1 cell of pairbce and of contrastive, x 4 protocols",
+              len(ts["rows"]) == 60 and sum(r["network"] == "random-siamese" for r in ts["rows"]) == 8
+              and sum(r["network"] == "random-pairbce" for r in ts["rows"]) == 4
+              and [sum(c["network"] == f"random-{n}" for c in pmt) for n in paper3.PAIR_NETS] == [8, 4, 4]
+              and all(0 <= r["rank1"] <= 1 for r in ts["rows"]))
 
         def units(t):
             return {(r["modality"], r["input"], r["network"], r["protocol"]): r["n_units"] for r in t["rows"]}
@@ -216,12 +374,33 @@ def main():
         f = latest("folds_E2_frame")
         check("folds: both arms pooled over 4 folds and two minus one reported",
               {"depth_one", "depth_two", "depth_two_minus_one"} <= set(f))
+        paper3.main(["folds", "--out", out, "--E", "2", "--E-siamese", "2"])
+        fs = latest("folds_E2_S2_frame")
+        check("folds with the Siamese networks: both arms, two minus one, and Siamese minus triplet per arm",
+              {"depth_one", "depth_one_siamese", "depth_two_siamese", "depth_two_minus_one_siamese",
+               "depth_one_siamese_minus_triplet", "depth_two_siamese_minus_triplet"} <= set(fs))
         paper3.main(["reject", "--out", out, "--E", "2"])
-        rj = latest("reject_E2_frame_best")["rows"]
-        check("rejection: 2 modalities x 2 inputs x 2 protocols; AUROC in [0, 1]; identified at 1% "
-              "false acceptance <= at 10% <= without rejection",
-              len(rj) == 8 and all(0 <= r["auroc"] <= 1 and r["dir_far1"] <= r["dir_far10"] + 1e-12
-                                   <= r["closed_rank1"] + 2e-12 for r in rj))
+        rjd = latest("reject_E2_frame_best")
+        rj = rjd["rows"]
+        check("rejection: every main cell (11) x 2 protocols; AUROC in [0, 1]; TPIR at FPIR 1% <= at 10% <= "
+              "rank-1 among the enrolled; FPIR reached in [0, 1]; the DET points rise with the FPIR",
+              len(rj) == 22 and all(0 <= r["auroc"] <= 1 and r["tpir_fpir1"] <= r["tpir_fpir10"] + 1e-12
+                                    <= r["closed_rank1"] + 2e-12 and 0 <= r["fpir_reached10"] <= 1
+                                    and all(x["tpir"] <= y["tpir"] + 1e-12 for x, y in zip(r["det"], r["det"][1:]))
+                                    for r in rj))
+        check("rejection: colour minus depth in TPIR for 5 colour cells x 2 protocols x 2 FPIRs, no pair-loss "
+              "contrast without the pair-loss networks",
+              sum(c["contrast"] == "colour minus depth" for c in rjd["contrasts"]) == 20
+              and not any(c["contrast"].endswith("minus triplet") for c in rjd["contrasts"]))
+        paper3.main(["reject", "--out", out, "--E", "2", "--E-siamese", "2"])
+        rs = latest("reject_E2_S2_frame_best")
+        check("rejection with the pair-loss networks: 15 cells x 2 protocols; minus triplet for siamese's 2 cells "
+              "and 1 cell each of pairbce and contrastive, x 2 protocols x 2 FPIRs; every interval ordered",
+              len(rs["rows"]) == 30
+              and [sum(c["contrast"] == f"{n} minus triplet" for c in rs["contrasts"]) for n in paper3.PAIR_NETS]
+              == [8, 4, 4]
+              and all(c["lo"] <= c["hi"] for c in rs["contrasts"])
+              and all(r["tpir_fpir10_interval"][0] <= r["tpir_fpir10_interval"][1] for r in rs["rows"]))
         try:
             paper3.main(["reject", "--out", out, "--E", "2", "--prep", prep, "--measure"])
             check("reject refuses --measure (standardised scores cannot be thresholded)", False)
@@ -230,16 +409,29 @@ def main():
         paper3.main(["reject", "--out", out, "--E", "2", "--unit", "recording"])
         rr = latest("reject_E2_recording_best")["rows"]
         check("rejection over whole recordings runs and stays within [0, 1]",
-              len(rr) == 8 and all(0 <= r["auroc"] <= 1 and 0 <= r["dir_far10"] <= 1 for r in rr))
+              len(rr) == 22 and all(0 <= r["auroc"] <= 1 and 0 <= r["tpir_fpir10"] <= 1 for r in rr))
         paper3.main(["reject", "--out", out, "--E", "2", "--folds", "--diagnose"])
         rf = latest("reject_E2_frame_best_folds")["rows"]
         d0 = rf[0]["diagnosis"] if rf else {}
         check("rejection with the fold networks: depth arms one and two, with the diagnosis stored",
               [r["input"] for r in rf] == ["scale_removed, arm one", "scale_removed, arm two"]
               and {"best_correct", "best_wrong", "best_unknown", "true_score", "auroc_true_vs_unknown"} <= set(d0))
-        check("run list: 15 colour-mask runs", len(paper3.run_lines("rgbmask")) == 15)
-        check("run list: 20 cohort runs", len(paper3.run_lines("cohort")) == 20)
-        check("run list: 40 runs of the 43-person arm", len(paper3.run_lines("folds43")) == 40)
+        paper3.main(["reject", "--out", out, "--E", "2", "--E-siamese", "2", "--folds"])
+        rfs = latest("reject_E2_S2_frame_best_folds")["rows"]
+        check("rejection with the fold networks of both kinds: depth arms one and two, triplet and Siamese",
+              sorted((r["input"], r["network"]) for r in rfs)
+              == sorted((f"scale_removed, arm {arm}", n) for arm in ("one", "two") for n in ("random", "random-siamese")))
+        ef = paper3.load_emb(os.path.join(out, "emb_fold0_one_depth_scale_removed_random_s0_e2.npz"))
+        seven = set(ef["subject"][ef["seq"] == "Testing/Walking"].tolist())
+        others = sorted(set(ef["subject"][ef["seq"] == "Training"].tolist()) - seven)
+        check("fold rejection enrols, with a fold's 6, the first 15 of the fold experiment's 21 single-session "
+              "people, none of whom the fold network saw",
+              len(seven) == 7 and len(others) == 21
+              and paper3.hash_order(others, paper3.TEST_SALT + "-distractors")[:paper3.N_UNSEEN]
+              == paper3.distractors(paper3.people(man)[0])[:15] and not set(others) & set(A1))
+        check("run list: 15 colour-mask runs", len(paper3.run_lines("rgbmask", "triplet")) == 15)
+        check("run list: 20 cohort runs", len(paper3.run_lines("cohort", "triplet")) == 20)
+        check("run list: 40 runs of the 43-person arm", len(paper3.run_lines("folds43", "triplet")) == 40)
         rng = np.random.default_rng(3)
         p_, n_ = rng.normal(1, 1, 300), rng.normal(0, 1, 400)
         check("weighted AUROC with unit weights equals AUROC; EER of identical scores is 0.5",
@@ -261,7 +453,16 @@ def main():
         check("pairs: 9 trained cells x 2 protocols, AUROC in [0, 1] inside its interval, colour minus depth "
               "for the 3 inputs both modalities have, and the identity-coded synthetic full frame verified",
               len(pr["rows"]) == 18 and all(0 <= r["lo"] <= r["hi"] <= 1 and 0 <= r["eer"] <= 0.6 for r in pr["rows"])
-              and len(pr["colour_minus_depth"]) == 6 and rows_p[("depth", "full", "same")]["auroc"] > 0.9)
+              and sum(c["contrast"] == "colour minus depth" for c in pr["contrasts"]) == 6
+              and rows_p[("depth", "full", "same")]["auroc"] > 0.9)
+        paper3.main(["pairs", "--out", out, "--E", "2", "--E-siamese", "2"])
+        ps = latest("pairs_E2_S2")
+        check("pairs with the pair-loss networks: 13 cells x 2 protocols; minus triplet for siamese's 2 cells and "
+              "1 cell each of pairbce and contrastive, x 2 protocols",
+              len(ps["rows"]) == 26
+              and [sum(c["contrast"] == f"{n} minus triplet" for c in ps["contrasts"]) for n in paper3.PAIR_NETS]
+              == [4, 2, 2]
+              and all(0 <= r["auroc"] <= 1 for r in ps["rows"]))
         A3 = paper3.training_people(man, keep, argparse.Namespace(kind="fold", fold=0, arm="two22"))
         train22 = paper3.people(man)[0]
         m = int(np.median([sum(map(len, A2[s])) for s in A2]))
@@ -294,8 +495,8 @@ def main():
               and [r["seeds"] for r in rt if r["modality"] == "depth"][0] == [0, 1])
         paper3.main(["reject", "--out", out, "--E", "2", "--rule", "consistency", "--unit", "recording"])
         rc = latest("reject_E2_recording_consistency")["rows"]
-        check("rule consistency over whole recordings: 8 rows, scores are shares of frames in [0, 1]",
-              len(rc) == 8 and all(0 <= r["auroc"] <= 1 and 0 <= r["diagnosis"]["best_unknown"] <= 1 for r in rc))
+        check("rule consistency over whole recordings: 22 rows, scores are shares of frames in [0, 1]",
+              len(rc) == 22 and all(0 <= r["auroc"] <= 1 and 0 <= r["diagnosis"]["best_unknown"] <= 1 for r in rc))
         try:
             paper3.main(["reject", "--out", out, "--E", "2", "--rule", "consistency"])
             check("rule consistency refuses single frames", False)

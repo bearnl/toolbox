@@ -1,32 +1,91 @@
-"""Paper 3: depth against colour for people absent from training (open-set re-identification).
+"""Paper 3: depth against colour for people absent from training, with a Siamese network, in
+the open set (people who were never enrolled must be rejected).
 
 BIWI RGBD-ID with paper 2's prepared data, read through paper 2's own loader (nothing of
 paper 2 is changed). Train on the 22 people who have one session, test on the 28 who have
-two. Depth and colour go through one pipeline; only the modality differs. A person is one
-prototype (mean of L2-normalised embeddings), a probe is matched to the nearest of the 28,
-and the measure is rank-1 with a 95% bootstrap interval over people.
+two. Depth and colour go through one pipeline; only the modality differs.
+
+Networks (--net). All are Siamese in the broad sense (Wang and Gupta 2015; Zheng, Yang and
+Hauptmann 2016): branches with shared weights compared by a distance, here paper 2's
+ConvNeXt-Tiny, Dropout 0.3, a bias-free layer to 256 features and batch normalisation. They
+differ only in the loss that compares the branches. In training a bias-free classifier of the
+training people follows the batch normalisation, and its cross-entropy on identities (label
+smoothing 0.1) is added to each network's own loss with equal weight. A person's prototype is
+the mean of the L2-normalised batch-normalised features of its enrolment frames. siamese,
+pairbce and contrastive are the pair-loss networks.
+    siamese  the batch normalisation has no shift or scale (in training every feature has zero
+             mean and unit variance over the batch; at test the moving averages are used).
+             The L2-normalised features of the twins are joined by a weighted L1 distance and
+             a sigmoid, the probability that the two images show one person (Koch et al.
+             2015). Its logit is b + sum_k w_k |f1_k - f2_k| with every weight w_k at most 0
+             (the weights start at minus the absolute value of their default initialisation,
+             and after every training step each positive weight is set to 0), so a difference
+             between the twins never counts as evidence of one person. It is trained with
+             binary cross-entropy on every pair of each batch, same-person and
+             different-person pairs weighted equally. The network is thus trained, as in Zheng
+             et al. (2017), with a verification loss and an identification loss. A probe is
+             scored against a person by the logit for the pair (probe, prototype).
+    triplet  the 256 features before the batch normalisation (BNNeck: scale, no shift) are
+             L2-normalised and trained with the batch-hard triplet loss (cosine, margin 0.3);
+             a probe is scored by the cosine to the prototype.
+    pairbce  as triplet (BNNeck, cosine scoring), but its own loss is the binary cross-entropy
+             on every pair of each batch, same-person and different-person pairs weighted
+             equally, of the logit 10 (cos - 0.35) of the two L2-normalised batch-normalised
+             features: a pair loss with a fixed boundary and no learnt head (Yi et al. 2014).
+             0.35 is a rounded boundary between the midpoints of the median cosines of
+             same-person and different-person frame pairs of the held-out training people
+             under the triplet network (pilot, depth): 0.34 at epoch 5 (medians 0.62 and
+             0.06) and 0.38 at epoch 20. The scale 10 gives the epoch-5 medians probabilities
+             of about 0.94 and 0.05, so a pair near its label stops pulling.
+    contrastive  as triplet (BNNeck, cosine scoring), but its own loss is a contrastive loss
+             (Hadsell et al. 2006) on the L2-normalised batch-normalised features with cosine
+             distance d: for each image of the batch, its farthest same-person image pulls
+             while d > 0.5 and its nearest different-person image pushes while d < 0.8. The
+             two margins lie half the triplet margin on either side of the boundary
+             1 - 0.35 = 0.65. Unlike the triplet loss, each pair is judged on its own against
+             a fixed distance, not against the other pair.
+The pilot runs on the 22 training people choose each network's training length E and say
+which network identifies better there.
+
+Open-set identification (reject). The 28 test people form 4 groups of 7; in each split the
+other 21 are enrolled and the 7 are never enrolled, so every person is unknown once. A probe
+is accepted when its best score exceeds a threshold, and identified when it is also named
+correctly. Each split's threshold is set on the never-enrolled probes of the other splits of
+the same network, never on its own. With the two-session fold networks each of a fold's 7 is
+never enrolled in turn, the gallery is the other 6 and 15 single-session people the network
+never saw (21, as above), and the threshold comes from the other turns of the same fold
+network. Reported: rank-1 among the enrolled (identification without rejection), the AUROC
+of enrolled against never-enrolled probes, and the true-positive identification rate (TPIR)
+at false-positive identification rates (FPIR) of 1% and 10% with the FPIR reached, a 95%
+interval from resampling people with every threshold set again, and points of the DET curve.
 
 On Nibi, from ~/projects/def-czarnuch/chenzz/toolbox:
     mkdir -p $SCRATCH/paper3/logs
-    python paper3.py runs > $SCRATCH/paper3/runs.txt
-    sbatch --array=1-$(wc -l < $SCRATCH/paper3/runs.txt) \
+    for g in all inputs rgbmask folds folds43; do python paper3.py runs $g --net siamese; done \
+        > $SCRATCH/paper3/runs_siamese.txt
+    sbatch --array=1-$(wc -l < $SCRATCH/paper3/runs_siamese.txt) \
+           --export=ALL,RUNS=$SCRATCH/paper3/runs_siamese.txt \
            --output=$SCRATCH/paper3/logs/%x_%A_%a.out run_paper3.slurm
-    # when the jobs have finished:
-    python paper3.py pilot --out $SCRATCH/paper3/runs          # training length E
-    python paper3.py table --out $SCRATCH/paper3/runs --E <E>  # results and colour minus depth
-    python paper3.py folds --out $SCRATCH/paper3/runs --E <E>  # two-session training
-    python paper3.py reject --out $SCRATCH/paper3/runs --E <E> # rejection of people never enrolled
-    python paper3.py pairs --out $SCRATCH/paper3/runs --E <E>  # verification on random pairs
-table, folds and reject also take --prep $SCRATCH/hiride2/prep with:
+    # when the jobs have finished (S is the pair-loss networks' E):
+    python paper3.py pilot --out $SCRATCH/paper3/runs                          # E of each network
+    python paper3.py table --out $SCRATCH/paper3/runs --E <E> --E-siamese <S>  # rank-1 among 28
+    python paper3.py folds --out $SCRATCH/paper3/runs --E <E> --E-siamese <S>  # two-session training
+    python paper3.py reject --out $SCRATCH/paper3/runs --E <E> --E-siamese <S> # open-set identification
+    python paper3.py pairs --out $SCRATCH/paper3/runs --E <E> --E-siamese <S>  # random pairs
+Without --E-siamese only the triplet networks are scored; with it every pair-loss network is
+scored at S and compared with the triplet network. table, folds and reject also take
+--prep $SCRATCH/hiride2/prep with:
     --unit window | recording   decide over 25 probe frames (an incomplete last window is
                                 dropped) or over the whole recording, by averaging the scores
     --full-body                 probes only where the mask touches neither image edge
-    --measure                   add paper 2's twelve body measurements in millimetres (z-scored
-                                with the 22 training people, Euclidean distance, median
-                                prototype): each matcher's scores are standardised over the
-                                28 candidates per probe and added, so no weight is chosen
+    --measure                   add paper 2's twelve body measurements (ten lengths, a surface
+                                area and a volume; z-scored with the 22 training people,
+                                Euclidean distance, median prototype): each matcher's scores
+                                are standardised over the 28 candidates per probe and added,
+                                so no weight is chosen
 
-Runs (python paper3.py runs <group>):
+Runs (python paper3.py runs <group> --net triplet | siamese | pairbce | contrastive; the lists
+of the pair-loss networks leave out the untrained runs, which have no loss of their own):
     all     30  pilot 6 (folds 0 to 2 inside the 22, normalised person, seed 0); main 20
                 (depth and colour x full frame and normalised person x seeds 0 to 4);
                 untrained 4 (the same cells, ImageNet weights, no training)
@@ -43,8 +102,9 @@ Runs (python paper3.py runs <group>):
                 21 from the first session only (arm one) or from both sessions (arm two),
                 equal frames per person, depth and colour, normalised person, 5 seeds; the
                 7 are matched among 28 candidates (themselves and 21 of the 22)
-Every trained run trains 20 epochs and keeps weights and embeddings after 5, 10, 15 and 20.
-A run whose last file exists is skipped; nothing is overwritten.
+Every trained run trains 20 epochs and keeps weights and embeddings after 5, 10, 15 and 20;
+a Siamese run stores its head with every embedding file. A run whose last file exists is
+skipped; nothing is overwritten.
 """
 import argparse
 import glob
@@ -61,6 +121,9 @@ TEST_SALT = "paper3-test-2026-11-28"
 CKPTS = (5, 10, 15, 20)
 P_PEOPLE, K_FRAMES = 8, 4          # a batch holds 8 people with 4 frames each
 MARGIN, LR, SHIFT, DIM = 0.3, 1e-4, 8, 256
+PAIR_NETS = ("siamese", "pairbce", "contrastive")
+PAIR_S, PAIR_COS = 10.0, 0.35
+POS_MARGIN, NEG_MARGIN = 1 - PAIR_COS - MARGIN / 2, 1 - PAIR_COS + MARGIN / 2
 GAP = 150                          # pilot probes start 150 frame numbers after the gallery
 WINDOW = 25                        # probe frames per decision with --unit window
 N_BOOT = 20000
@@ -190,11 +253,20 @@ def eval_rows(man, keep, a):
 
 # ----------------------------------------------------------------------------- model and training
 
-def build(ch, size, n_classes, pretrained):
-    """Paper 2's ConvNeXt-Tiny (1-channel stem for depth, row-wise pooling), then
-    Dropout 0.3, a bias-free layer to 256, BNNeck (scale, no shift), bias-free classifier.
-    Returns (training model with outputs [features, normalised features, logits],
-    model of the pooled backbone features)."""
+def build(ch, size, n_classes, pretrained, net):
+    """Paper 2's ConvNeXt-Tiny (1-channel stem for depth, row-wise pooling), then Dropout 0.3
+    and a bias-free layer to 256 features: the branch. Batch normalisation and a bias-free
+    classifier of the training people follow it. Returns (model, head, model of the pooled
+    backbone features); the model's outputs are [branch features, batch-normalised features
+    (the matching features), logits of the classifier]. Siamese: the batch normalisation has
+    no shift or scale, and the head is one unit on |f1 - f2| of the L2-normalised matching
+    features with weights at most 0, so its output, the logit of the same-person probability,
+    is its bias minus a weighted L1 distance. ImageNet features of depth images share one
+    dominant direction, which the batch normalisation removes from each training batch; the
+    pair loss alone has a constant optimum (ln 2) with every embedding equal, and the
+    classifier's loss gives every image a gradient towards its own person, away from that
+    optimum. Triplet, pairbce and contrastive: the batch normalisation is BNNeck (scale, no
+    shift), and there is no head."""
     import tensorflow as tf
     from hiride_train import build_convnext
     L = tf.keras.layers
@@ -202,9 +274,46 @@ def build(ch, size, n_classes, pretrained):
     pooled = [l for l in base.layers if isinstance(l, L.Dropout)][0].input
     x = L.Dropout(0.3)(pooled)
     f = L.Dense(DIM, use_bias=False, name="emb")(x)
-    bn = L.BatchNormalization(center=False, name="bnneck")(f)
+    if net == "siamese":
+        bn = L.BatchNormalization(center=False, scale=False, dtype="float32", name="bn")(f)
+        head = L.Dense(1, dtype="float32", name="head")
+        head.build((None, DIM))
+        head.kernel.assign(-tf.abs(head.kernel))
+    else:
+        bn = L.BatchNormalization(center=False, name="bnneck")(f)
+        head = None
     logits = L.Dense(max(n_classes, 1), use_bias=False, dtype="float32", name="cls")(bn)
-    return tf.keras.Model(base.input, [f, bn, logits]), tf.keras.Model(base.input, pooled)
+    return tf.keras.Model(base.input, [f, bn, logits]), head, tf.keras.Model(base.input, pooled)
+
+
+def keep_distance(head):
+    """Set every positive weight of the Siamese head to 0: the projection after each optimiser
+    step, which keeps the head's logit its bias minus a weighted L1 distance."""
+    import tensorflow as tf
+    head.kernel.assign(tf.minimum(head.kernel, 0.0))
+
+
+def match_features(model):
+    """The features a network matches with: the batch-normalised ones (model output 1)."""
+    return lambda x: model(x, training=False)[1]
+
+
+def pair_loss(f, y, head):
+    """Binary cross-entropy on every pair i < j of the batch, with the mean over same-person
+    pairs and the mean over different-person pairs weighted equally. The logit is the Siamese
+    head on |f1 - f2| of the L2-normalised features, or without a head (pairbce)
+    PAIR_S (cos - PAIR_COS) of the two L2-normalised features."""
+    import tensorflow as tf
+    f = tf.math.l2_normalize(tf.cast(f, tf.float32), axis=1)
+    if head is None:
+        z = PAIR_S * (tf.matmul(f, f, transpose_b=True) - PAIR_COS)
+    else:
+        z = head(tf.abs(f[:, None, :] - f[None, :, :]))[..., 0]
+    same = tf.cast(tf.equal(y[:, None], y[None, :]), tf.float32)
+    upper = 1.0 - tf.linalg.band_part(tf.ones_like(z), -1, 0)
+    bce = tf.nn.sigmoid_cross_entropy_with_logits(labels=same, logits=z)
+    pos, neg = same * upper, (1.0 - same) * upper
+    return 0.5 * (tf.reduce_sum(bce * pos) / tf.reduce_sum(pos) + tf.reduce_sum(bce * neg) / tf.reduce_sum(neg))
 
 
 def batch_hard(f, y):
@@ -216,6 +325,19 @@ def batch_hard(f, y):
     pos = tf.reduce_max(tf.where(same, d, -1e9), axis=1)
     neg = tf.reduce_min(tf.where(same, 1e9, d), axis=1)
     return tf.reduce_mean(tf.nn.relu(pos - neg + MARGIN))
+
+
+def contrastive(f, y):
+    """Contrastive loss on L2-normalised features, cosine distance d: for each image, its
+    farthest same-person image of the batch while d > POS_MARGIN and its nearest
+    different-person image while d < NEG_MARGIN, each against its fixed margin."""
+    import tensorflow as tf
+    f = tf.math.l2_normalize(tf.cast(f, tf.float32), axis=1)
+    d = 1.0 - tf.matmul(f, f, transpose_b=True)
+    same = tf.equal(y[:, None], y[None, :])
+    pos = tf.reduce_max(tf.where(same, d, -1e9), axis=1)
+    neg = tf.reduce_min(tf.where(same, 1e9, d), axis=1)
+    return tf.reduce_mean(tf.nn.relu(pos - POS_MARGIN) + tf.nn.relu(NEG_MARGIN - neg))
 
 
 def augment(rng, x):
@@ -250,15 +372,21 @@ def embed(fn, X, bs=64):
 
 def run_tag(a):
     kind = {"main": "main", "pilot": f"pilot{a.fold}", "fold": f"fold{a.fold}_{a.arm}"}[a.kind]
-    how = a.init if a.epochs else f"{a.init}-untrained"
+    if not a.epochs:
+        how = f"{a.init}-untrained"
+    else:
+        how = a.init if a.net == "triplet" else f"{a.init}-{a.net}"
     cond = a.condition + ("-rgbmask" if a.mask_source == "rgbseg" else "")
     return f"{kind}_{a.modality}_{cond}_{how}_s{a.seed}"
 
 
-def save_emb(path, F, rows, role, man):
+def save_emb(path, F, rows, role, man, head=None):
+    """Embeddings of the rows, with the Siamese head's weights and bias when there is one."""
     tmp = path + ".part.npz"
+    extra = {} if head is None else dict(head_w=head.kernel.numpy()[:, 0].astype(np.float32),
+                                         head_b=np.float32(head.bias.numpy()[0]))
     np.savez(tmp, rows=rows, role=role, subject=man["subject"][rows], seq=man["seq"][rows],
-             frame=man["frame"][rows], feats=F.astype(np.float16))
+             frame=man["frame"][rows], feats=F.astype(np.float16), **extra)
     os.replace(tmp, path)          # the final name never existed: train() checks first
 
 
@@ -283,9 +411,9 @@ def embed_cohort(a, tag):
     rows = np.concatenate([rows_of(man, keep, s, SEQ_A) for s in train22])
     X = load_images(shards, plates, man, rows, a, dtype=np.float16)
     size, ch = X.shape[1], X.shape[3]
-    model, _ = build(ch, size, len(train22), pretrained=False)
+    model, _, _ = build(ch, size, len(train22), pretrained=False, net=a.net)
     model.load_weights(weights)
-    save_emb(path, embed(lambda x: model(x, training=False)[1], X), rows, np.array(["-"] * len(rows)), man)
+    save_emb(path, embed(match_features(model), X), rows, np.array(["-"] * len(rows)), man)
     print(f"[done] cohort of {len(train22)} people, {len(rows)} frames: {path}")
 
 
@@ -322,7 +450,7 @@ def train(a):
     labels = {s: i for i, s in enumerate(sorted(tp))}
     size = next(iter(shards[0].values())).shape[1]
     ch = 3 if a.modality == "rgb" else 1
-    model, backbone = build(ch, size, len(labels), pretrained=(a.init == "imagenet"))
+    model, head, backbone = build(ch, size, len(labels), pretrained=(a.init == "imagenet"), net=a.net)
 
     if not a.epochs:                             # no training: pooled backbone features
         save_emb(last, embed(lambda x: backbone(x, training=False), Xe), erows, role, man)
@@ -361,30 +489,47 @@ def train(a):
     ce = tf.keras.losses.CategoricalCrossentropy(from_logits=True, label_smoothing=0.1)
     n_cls = len(labels)
 
+    variables = model.trainable_variables + ([] if head is None else head.trainable_variables)
+
+    own = "triplet" if a.net == "triplet" else "pair"
+    log[own], log["identity"] = [], []
+
     @tf.function
     def step(x, y):
         with tf.GradientTape() as tape:
-            f, _, logits = model(x, training=True)
-            loss = batch_hard(f, y) + ce(tf.one_hot(y, n_cls), logits)
+            f, bn, logits = model(x, training=True)
+            if a.net == "triplet":
+                metric = batch_hard(f, y)
+            elif a.net == "contrastive":
+                metric = contrastive(bn, y)
+            else:
+                metric = pair_loss(bn, y, head)
+            ident = ce(tf.one_hot(y, n_cls), logits)
+            loss = metric + ident
             scaled = opt.get_scaled_loss(loss) if a.mixed else loss
-        g = tape.gradient(scaled, model.trainable_variables)
+        g = tape.gradient(scaled, variables)
         if a.mixed:
             g = opt.get_unscaled_gradients(g)
-        opt.apply_gradients(zip(g, model.trainable_variables))
-        return loss
+        opt.apply_gradients(zip(g, variables))
+        if head is not None:
+            keep_distance(head)
+        return loss, metric, ident
 
     for epoch in range(1, a.epochs + 1):
-        m = float(np.mean([float(step(*batch())) for _ in range(steps)]))
+        m, lm, li = (float(v) for v in np.mean([[float(v) for v in step(*batch())] for _ in range(steps)], axis=0))
         log["epochs"].append(m)
-        print(f"[epoch {epoch}] loss {m:.4f}  {time.time() - t0:.0f} s", flush=True)
+        log[own].append(lm)
+        log["identity"].append(li)
+        print(f"[epoch {epoch}] loss {m:.4f} ({own} {lm:.4f}, identity {li:.4f})  {time.time() - t0:.0f} s",
+              flush=True)
         if not np.isfinite(m):
             log["diverged"] = epoch
             json.dump(log, open(logpath, "w"), indent=1)
             sys.exit(f"error: loss not finite at epoch {epoch}")
         if epoch in ckpts:
             model.save_weights(os.path.join(a.out, f"w_{tag}_e{epoch}.weights.h5"))
-            F = embed(lambda x: model(x, training=False)[1], Xe)
-            save_emb(os.path.join(a.out, f"emb_{tag}_e{epoch}.npz"), F, erows, role, man)
+            F = embed(match_features(model), Xe)
+            save_emb(os.path.join(a.out, f"emb_{tag}_e{epoch}.npz"), F, erows, role, man, head)
             print(f"[saved] epoch {epoch}: weights and {len(erows)} embeddings", flush=True)
     log["seconds"] = time.time() - t0
     log["steps_per_epoch"] = steps
@@ -394,12 +539,31 @@ def train(a):
 
 # ----------------------------------------------------------------------------- evaluation
 
-def scores(G, gsub, Pf):
-    """(candidates, similarity of each probe frame to one prototype per gallery person)."""
+def head_of(e):
+    """(weights, bias) of the Siamese head stored with a network's embeddings; None for a
+    network without a head, which is scored by the cosine."""
+    return (e["head_w"].astype(np.float32), float(e["head_b"])) if "head_w" in e else None
+
+
+def scores(G, gsub, Pf, head=None):
+    """(candidates, score of each probe frame against one prototype per gallery person): the
+    cosine, or with a Siamese head the logit of the probability that probe and prototype show
+    one person."""
     cands = np.array(sorted(set(gsub.tolist())))
     proto = np.stack([G[gsub == c].astype(np.float32).mean(0) for c in cands])
     proto /= np.maximum(np.linalg.norm(proto, axis=1, keepdims=True), 1e-12)
-    return cands, Pf.astype(np.float32) @ proto.T
+    P = Pf.astype(np.float32)
+    if head is None:
+        return cands, P @ proto.T
+    w, b = head
+    return cands, np.stack([np.abs(P - q) @ w for q in proto], 1) + b
+
+
+def pair_scores(F, i, j, head):
+    """Score of each image pair (F[i], F[j]): the cosine, or the Siamese head's logit."""
+    if head is None:
+        return (F[i] * F[j]).sum(1)
+    return np.abs(F[i] - F[j]) @ head[0] + head[1]
 
 
 def ranks_of(S, cands, psub):
@@ -412,8 +576,8 @@ def ranks_of(S, cands, psub):
     return (S >= st[:, None] - 1e-9).sum(1)          # the true person itself counts once
 
 
-def ranks(G, gsub, Pf, psub):
-    cands, S = scores(G, gsub, Pf)
+def ranks(G, gsub, Pf, psub, head=None):
+    cands, S = scores(G, gsub, Pf, head)
     return ranks_of(S, cands, psub)
 
 
@@ -472,12 +636,13 @@ def unit_scores(e, gseq, pseq, a, ex, enrolled=None):
         g &= np.isin(e["subject"], enrolled)
     if ex is not None and a.full_body:
         p &= ex.full_body[e["rows"]]
-    cands, S = scores(e["feats"][g], e["subject"][g], e["feats"][p])
+    hd = head_of(e)
+    cands, S = scores(e["feats"][g], e["subject"][g], e["feats"][p], hd)
     if ex is not None and ex.M is not None:
         S2 = measure_scores(ex.M, e["rows"][g], e["subject"][g], e["rows"][p], cands)
         S = standardise(S2) if a.measure_only else standardise(S) + standardise(S2)
     rule = getattr(a, "rule", "best")
-    C = scores(e["cohort_feats"], e["cohort_subject"], e["feats"][p])[1] if rule == "tnorm" else None
+    C = scores(e["cohort_feats"], e["cohort_subject"], e["feats"][p], hd)[1] if rule == "tnorm" else None
     psub, prow, pfr = e["subject"][p], e["rows"][p], e["frame"][p]
     if a.unit != "frame":            # average the scores over windows or whole recordings
         if rule == "consistency":    # or the share of frames whose best match is each candidate
@@ -522,6 +687,27 @@ def setting(a):
     return f"{a.unit}{'_fullbody' if a.full_body else ''}{'_measure' if a.measure else ''}"
 
 
+def nets(a):
+    """The trained networks scored, by their name in file names: triplet at --E, and the
+    pair-loss networks at --E-siamese when it is given."""
+    return [NET] + ([f"{NET}-{n}" for n in PAIR_NETS] if a.E_siamese is not None else [])
+
+
+def epoch_of(a, how):
+    """The checkpoint scored for a trained network (None for a pair-loss one without
+    --E-siamese)."""
+    return a.E if how == NET else a.E_siamese
+
+
+def pair_name(how):
+    """A pair-loss network's name without the initialisation (siamese, pairbce, contrastive)."""
+    return how[len(NET) + 1:]
+
+
+def tag_E(a):
+    return f"E{a.E}" + ("" if a.E_siamese is None else f"_S{a.E_siamese}")
+
+
 def write_result(folder, name, obj):
     path = os.path.join(folder, f"{name}_{time.strftime('%Y%m%d_%H%M%S')}.json")
     if os.path.exists(path):
@@ -532,38 +718,53 @@ def write_result(folder, name, obj):
 
 
 def cmd_pilot(a):
-    """V(e): rank-1 of held-out training people, averaged over people then over folds 0 to 2.
-    E per modality is the smallest e within 0.01 of the best V; one E, the larger, for both."""
+    """V(e): rank-1 of held-out training people, averaged over people then over folds 0 to 2,
+    for each network that has pilot runs. E per modality is the smallest e within 0.01 of the
+    best V; one E, the larger, for both modalities. The network whose V(E), averaged over the
+    modalities, is higher identifies better on the training people."""
     out = {}
-    for mod in MODALITIES:
-        V = {}
-        for e in CKPTS:
-            per_fold = []
-            for k in range(3):
-                d = load_emb(os.path.join(a.out, f"emb_pilot{k}_{mod}_scale_removed_{NET}_s0_e{e}.npz"))
-                g, p = d["role"] == "g", d["role"] == "p"
-                ok = ranks(d["feats"][g], d["subject"][g], d["feats"][p], d["subject"][p]) == 1
-                subj = d["subject"][p]
-                per_fold.append(np.mean([ok[subj == s].mean() for s in np.unique(subj)]))
-            V[e] = float(np.mean(per_fold))
-        best, worst = max(V.values()), min(V.values())
-        E = CKPTS[0] if best - worst < 0.01 else min(e for e in CKPTS if V[e] >= best - 0.01 - 1e-9)
-        out[mod] = dict(V=V, E=E)
-        print(f"{mod:5s} V(e): " + "  ".join(f"{e}: {V[e]:.3f}" for e in CKPTS) + f"  -> {E}")
-    E = max(out[m]["E"] for m in MODALITIES)
-    print(f"E = {E}")
-    write_result(a.out, "pilot", dict(modalities=out, E=E))
+    for how in [NET] + [f"{NET}-{n}" for n in PAIR_NETS]:
+        if not glob.glob(os.path.join(a.out, f"emb_pilot*_{how}_s0_e*.npz")):
+            print(f"[skip] no pilot runs of {how}")
+            continue
+        res = {}
+        for mod in MODALITIES:
+            V = {}
+            for e in CKPTS:
+                per_fold = []
+                for k in range(3):
+                    d = load_emb(os.path.join(a.out, f"emb_pilot{k}_{mod}_scale_removed_{how}_s0_e{e}.npz"))
+                    g, p = d["role"] == "g", d["role"] == "p"
+                    ok = ranks(d["feats"][g], d["subject"][g], d["feats"][p], d["subject"][p], head_of(d)) == 1
+                    subj = d["subject"][p]
+                    per_fold.append(np.mean([ok[subj == s].mean() for s in np.unique(subj)]))
+                V[e] = float(np.mean(per_fold))
+            best, worst = max(V.values()), min(V.values())
+            E = CKPTS[0] if best - worst < 0.01 else min(e for e in CKPTS if V[e] >= best - 0.01 - 1e-9)
+            res[mod] = dict(V=V, E=E)
+            print(f"{how:22s} {mod:5s} V(e): " + "  ".join(f"{e}: {V[e]:.3f}" for e in CKPTS) + f"  -> {E}")
+        E = max(res[m]["E"] for m in MODALITIES)
+        out[how] = dict(modalities=res, E=E, V_at_E=float(np.mean([res[m]["V"][E] for m in MODALITIES])))
+        print(f"{how}: E = {E}, V(E) averaged over the modalities {out[how]['V_at_E']:.3f}")
+    if not out:
+        sys.exit("error: no pilot runs found")
+    better = max(out, key=lambda h: out[h]["V_at_E"])
+    print(f"identifies better on the training people: {better}")
+    write_result(a.out, "pilot", dict(networks=out, better=better))
 
 
 def cells_main(a):
-    """{(modality, input, network): {seed: embedding file}}, trained networks at checkpoint E."""
+    """{(modality, input, network): {seed: embedding file}}: the trained networks at their
+    checkpoint (pair-loss ones only with --E-siamese) and the untrained ones."""
     cells = {}
     for path in sorted(glob.glob(os.path.join(a.out, "emb_main_*.npz"))):
+        if path.endswith(".part.npz"):
+            continue
         body, ep = os.path.basename(path)[len("emb_main_"):-len(".npz")].rsplit("_e", 1)
         mod, rest = body.split("_", 1)
         cond_how, seed = rest.rsplit("_s", 1)
         cond, how = cond_how.rsplit("_", 1)
-        if not how.endswith("-untrained") and int(ep) != a.E:
+        if not how.endswith("-untrained") and int(ep) != epoch_of(a, how):
             continue
         cells.setdefault((mod, cond, how), {})[int(seed)] = path
     return cells
@@ -601,9 +802,9 @@ def cmd_table(a):
                              chance=1 / 28, best_constant=best_constant(subj)))
             per[(mod, cond, how, name)] = dict(zip(sorted(files), parts))
     print(f"setting: {setting(a)}{' (measurements only)' if a.measure_only else ''}")
-    print(f"{'modality':8s} {'input':14s} {'network':18s} {'protocol':14s} units  rank-1 [95% interval]  rank-5   MRR")
+    print(f"{'modality':8s} {'input':14s} {'network':22s} {'protocol':14s} units  rank-1 [95% interval]  rank-5   MRR")
     for r in rows:
-        print(f"{r['modality']:8s} {r['input']:14s} {r['network']:18s} {r['protocol']:14s} {r['n_units']:5d} "
+        print(f"{r['modality']:8s} {r['input']:14s} {r['network']:22s} {r['protocol']:14s} {r['n_units']:5d} "
               f"{100 * r['rank1']:5.1f} [{100 * r['lo']:5.1f}, {100 * r['hi']:5.1f}]  "
               f"{100 * r['rank5']:5.1f} {100 * r['mrr']:5.1f}  (chance 3.57%, best constant "
               f"{100 * r['best_constant']:.2f}%)")
@@ -617,9 +818,18 @@ def cmd_table(a):
                               per_seed=each))
         print(f"colour minus depth, {cond}, {how}, {name}: {100 * diff:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}]"
               f"  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
-    write_result(a.out, f"table_E{a.E}_{setting(a)}{'_only' if a.measure_only else ''}",
-                 dict(E=a.E, setting=setting(a), measure_only=a.measure_only, rows=rows,
-                      colour_minus_depth=contrasts))
+    against = []
+    for (mod, cond, how, name), c in sorted(per.items()):
+        if how not in nets(a)[1:] or (mod, cond, NET, name) not in per:
+            continue
+        diff, lo, hi, each, seeds = paired(c, per[(mod, cond, NET, name)])
+        against.append(dict(network=how, modality=mod, input=cond, protocol=name, seeds=seeds, diff=diff, lo=lo,
+                            hi=hi, per_seed=each))
+        print(f"{pair_name(how)} minus triplet, {mod}, {cond}, {name}: {100 * diff:+.1f} [{100 * lo:+.1f}, "
+              f"{100 * hi:+.1f}]  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
+    write_result(a.out, f"table_{tag_E(a)}_{setting(a)}{'_only' if a.measure_only else ''}",
+                 dict(E=a.E, E_siamese=a.E_siamese, setting=setting(a), measure_only=a.measure_only, rows=rows,
+                      colour_minus_depth=contrasts, pair_minus_triplet=against))
 
 
 FOLD_ARMS = ("one", "two", "two22")
@@ -631,44 +841,57 @@ def cmd_folds(a):
     (the fold's 7 and 21 single-session people), or with --gallery7 the fold's 7 alone, which
     is the fair comparison for arm two22, whose network was trained on those 21."""
     ex, res, out = extra_for(a), {}, {}
-    for mod in MODALITIES:
-        for arm in FOLD_ARMS:
-            per_seed = {}
-            for seed in range(5):
-                files = [os.path.join(a.out, f"emb_fold{k}_{arm}_{mod}_scale_removed_{NET}_s{seed}_e{a.E}.npz")
-                         for k in range(4)]
-                if not all(os.path.exists(f) for f in files):
+    for how in nets(a):
+        sfx = "" if how == NET else f"_{pair_name(how)}"
+        for mod in MODALITIES:
+            for arm in FOLD_ARMS:
+                per_seed = {}
+                for seed in range(5):
+                    files = [os.path.join(a.out, f"emb_fold{k}_{arm}_{mod}_scale_removed_{how}_s{seed}_"
+                                                 f"e{epoch_of(a, how)}.npz") for k in range(4)]
+                    if not all(os.path.exists(f) for f in files):
+                        continue
+                    ok, subj, prow, fold_rate = [], [], [], []
+                    for f in files:
+                        e = load_emb(f)
+                        seven = sorted(set(e["subject"][e["seq"] == SEQ_WALK].tolist())) if a.gallery7 else None
+                        S, cands, s, pr = unit_scores(e, SEQ_A, SEQ_WALK, a, ex, seven)
+                        r = ranks_of(S, cands, s)
+                        ok.append((r == 1).astype(float)); subj.append(s); prow.append(pr)
+                        fold_rate.append(float((r == 1).mean()))
+                    order = np.argsort(np.concatenate(prow), kind="stable")
+                    per_seed[seed] = (np.concatenate(ok)[order], np.concatenate(subj)[order], fold_rate)
+                if not per_seed:
                     continue
-                ok, subj, prow, fold_rate = [], [], [], []
-                for f in files:
-                    e = load_emb(f)
-                    seven = sorted(set(e["subject"][e["seq"] == SEQ_WALK].tolist())) if a.gallery7 else None
-                    S, cands, s, pr = unit_scores(e, SEQ_A, SEQ_WALK, a, ex, seven)
-                    r = ranks_of(S, cands, s)
-                    ok.append((r == 1).astype(float)); subj.append(s); prow.append(pr)
-                    fold_rate.append(float((r == 1).mean()))
-                order = np.argsort(np.concatenate(prow), kind="stable")
-                per_seed[seed] = (np.concatenate(ok)[order], np.concatenate(subj)[order], fold_rate)
-            if not per_seed:
-                continue
-            lo, hi = interval([(v[0], v[1]) for v in per_seed.values()])
-            rate = float(np.mean([v[0].mean() for v in per_seed.values()]))
-            res[(mod, arm)] = per_seed
-            out[f"{mod}_{arm}"] = dict(seeds=sorted(per_seed), rank1=rate, lo=lo, hi=hi)
-            print(f"{mod:5s} arm {arm}: rank-1 {100 * rate:.1f} [{100 * lo:.1f}, {100 * hi:.1f}] seeds {sorted(per_seed)}")
-        for x, y in (("two", "one"), ("two22", "two"), ("two22", "one")):
-            if (mod, x) in res and (mod, y) in res:
-                diff, lo, hi, each, seeds = paired(res[(mod, x)], res[(mod, y)])
-                out[f"{mod}_{x}_minus_{y}"] = dict(diff=diff, lo=lo, hi=hi, per_seed=each, seeds=seeds)
-                print(f"{mod:5s} arm {x} minus arm {y}: {100 * diff:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}]"
-                      f"  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
-    for arm in FOLD_ARMS:
-        if ("rgb", arm) in res and ("depth", arm) in res:
-            diff, lo, hi, each, seeds = paired(res[("rgb", arm)], res[("depth", arm)])
-            out[f"colour_minus_depth_{arm}"] = dict(diff=diff, lo=lo, hi=hi, per_seed=each, seeds=seeds)
-            print(f"arm {arm}: colour minus depth {100 * diff:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}]")
+                lo, hi = interval([(v[0], v[1]) for v in per_seed.values()])
+                rate = float(np.mean([v[0].mean() for v in per_seed.values()]))
+                res[(how, mod, arm)] = per_seed
+                out[f"{mod}_{arm}{sfx}"] = dict(seeds=sorted(per_seed), rank1=rate, lo=lo, hi=hi)
+                print(f"{how:22s} {mod:5s} arm {arm}: rank-1 {100 * rate:.1f} [{100 * lo:.1f}, {100 * hi:.1f}] "
+                      f"seeds {sorted(per_seed)}")
+            for x, y in (("two", "one"), ("two22", "two"), ("two22", "one")):
+                if (how, mod, x) in res and (how, mod, y) in res:
+                    diff, lo, hi, each, seeds = paired(res[(how, mod, x)], res[(how, mod, y)])
+                    out[f"{mod}_{x}_minus_{y}{sfx}"] = dict(diff=diff, lo=lo, hi=hi, per_seed=each, seeds=seeds)
+                    print(f"{how:22s} {mod:5s} arm {x} minus arm {y}: {100 * diff:+.1f} [{100 * lo:+.1f}, "
+                          f"{100 * hi:+.1f}]  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
+        for arm in FOLD_ARMS:
+            if (how, "rgb", arm) in res and (how, "depth", arm) in res:
+                diff, lo, hi, each, seeds = paired(res[(how, "rgb", arm)], res[(how, "depth", arm)])
+                out[f"colour_minus_depth_{arm}{sfx}"] = dict(diff=diff, lo=lo, hi=hi, per_seed=each, seeds=seeds)
+                print(f"{how:22s} arm {arm}: colour minus depth {100 * diff:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}]")
+    for how in nets(a)[1:]:
+        for mod in MODALITIES:
+            for arm in FOLD_ARMS:
+                s, t = (how, mod, arm), (NET, mod, arm)
+                if s in res and t in res:
+                    diff, lo, hi, each, seeds = paired(res[s], res[t])
+                    out[f"{mod}_{arm}_{pair_name(how)}_minus_triplet"] = dict(diff=diff, lo=lo, hi=hi, per_seed=each,
+                                                                              seeds=seeds)
+                    print(f"{mod:5s} arm {arm}: {pair_name(how)} minus triplet {100 * diff:+.1f} [{100 * lo:+.1f}, "
+                          f"{100 * hi:+.1f}]")
     print("gallery: " + ("the fold's 7 test people (chance 1 in 7)" if a.gallery7 else "28 candidates"))
-    write_result(a.out, f"folds_E{a.E}_{setting(a)}{'_gallery7' if a.gallery7 else ''}", out)
+    write_result(a.out, f"folds_{tag_E(a)}_{setting(a)}{'_gallery7' if a.gallery7 else ''}", out)
 
 
 def auroc(pos, neg):
@@ -680,107 +903,201 @@ def auroc(pos, neg):
     return float((below + 0.5 * equal).sum() / (len(pos) * len(neg)))
 
 
-FARS = (0.01, 0.10)
+FPIRS = (0.01, 0.10)
+CURVE = (0.01, 0.02, 0.05, 0.10, 0.20, 0.50)
+N_UNSEEN = 15
+N_OPEN_BOOT = 2000
+
+
+def held_out(splits):
+    """Per split of one network: the never-enrolled probe scores of its other splits, sorted,
+    with their people, then the split's own (never-enrolled best scores and people, enrolled
+    best scores, named correctly, enrolled people)."""
+    out = []
+    for j, (tu, su, tk, ok, sk) in enumerate(splits):
+        u = np.concatenate([s[0] for i, s in enumerate(splits) if i != j])
+        p = np.concatenate([s[1] for i, s in enumerate(splits) if i != j])
+        o = np.argsort(u, kind="stable")
+        out.append((u[o], p[o], tu, su, tk, ok, sk))
+    return out
+
+
+def open_rates(prepared, f, c):
+    """(TPIR, FPIR) at the target FPIR f, every person weighted by c. Each split's threshold is
+    the smallest held-out never-enrolled score above which at most a share f of the held-out
+    probes lies; a probe is accepted when its best score exceeds the threshold. A split whose
+    held-out probes all have weight 0 has no threshold; its enrolled probes are the people of
+    those held-out probes, so they have weight 0 too, and the split is left out. A rate with no
+    probe of weight above 0 is unknown (NaN)."""
+    hit = n = fa = m = 0.0
+    for u, p, tu, su, tk, ok, sk in prepared:
+        cum = np.cumsum(c[p])
+        if not len(u) or cum[-1] == 0:
+            if c[sk].sum() > 0:
+                sys.exit("error: a split has enrolled probes but no held-out never-enrolled probes to set "
+                         "its threshold on")
+            continue
+        tau = u[min(int(np.searchsorted(cum, (1 - f) * cum[-1] - 1e-9)), len(u) - 1)]
+        hit += (c[sk] * (ok & (tk > tau))).sum()
+        n += c[sk].sum()
+        fa += (c[su] * (tu > tau)).sum()
+        m += c[su].sum()
+    return (hit / n if n else np.nan), (fa / m if m else np.nan)
+
+
+def open_boot(prepared, f, k):
+    """Replicates of the seed-averaged TPIR at f: k people drawn with replacement (the same draws
+    for every cell, a person's enrolled and never-enrolled probes together), every threshold
+    set again in each replicate."""
+    rng = np.random.default_rng(0)
+    reps = np.empty(N_OPEN_BOOT)
+    for b in range(N_OPEN_BOOT):
+        c = np.bincount(rng.integers(0, k, k), minlength=k).astype(np.float64)
+        reps[b] = np.mean([open_rates(p, f, c)[0] for p in prepared])
+    return reps
 
 
 def cmd_reject(a):
-    """Rejection of people who were never enrolled. The 28 test people are split into the 4
-    groups of 7 of the fold experiment; in each split the other 21 are enrolled and the 7 are
-    unknown probes, so every person is unknown once. A probe is accepted when its best score
-    exceeds a threshold. Reported per trained network: rank-1 among the 21 without rejection,
-    the AUROC of enrolled against unknown probes, and the detection and identification rate
-    (enrolled probes accepted and named correctly) at the threshold that accepts 1% and 10% of
-    unknown probes, set per seed."""
+    """Open-set identification (module docstring): the main networks with 4 splits of 21 enrolled
+    and 7 never enrolled, or with --folds the fold networks of arms one and two, each of a fold's
+    7 never enrolled in turn with the other 6 and 15 unseen single-session people enrolled.
+    Reported per cell: rank-1 among the enrolled without rejection, the AUROC of enrolled against
+    never-enrolled best scores (within each network, averaged), TPIR at FPIR 1% and 10% with the
+    FPIR reached (every threshold from the other splits of the same network), the DET points,
+    and colour minus depth and each pair-loss network minus triplet in TPIR on identical draws
+    of people."""
     if a.measure or a.measure_only:
         sys.exit("error: reject does not take --measure: the combined scores are standardised per "
                  "probe, so the best one says how far the top candidate stands out, not how close "
                  "it is, and a threshold on it cannot reject people who were never enrolled")
-    ex, rows = extra_for(a), []
-    if a.folds:   # the fold networks: each of a fold's 7 test people is left out of the gallery in turn
+    ex, rows, boots = extra_for(a), [], {}
+    if a.folds:
         cells = {}
-        for mod in MODALITIES:
-            for arm in ("one", "two"):
-                for seed in range(5):
-                    files = [os.path.join(a.out, f"emb_fold{k}_{arm}_{mod}_scale_removed_{NET}_s{seed}_e{a.E}.npz")
-                             for k in range(4)]
-                    if all(os.path.exists(f) for f in files):
-                        cells.setdefault((mod, f"scale_removed, arm {arm}"), {})[seed] = files
+        for how in nets(a):
+            for mod in MODALITIES:
+                for arm in ("one", "two"):
+                    for seed in range(5):
+                        files = [os.path.join(a.out, f"emb_fold{k}_{arm}_{mod}_scale_removed_{how}_s{seed}_"
+                                                     f"e{epoch_of(a, how)}.npz") for k in range(4)]
+                        if all(os.path.exists(f) for f in files):
+                            cells.setdefault((mod, f"scale_removed, arm {arm}", how), {})[seed] = files
         jobs = [(key, "cross", files) for key, files in sorted(cells.items())]
     else:
-        jobs = [((mod, cond), name, files) for (mod, cond, how), files in sorted(cells_main(a).items())
-                if how == NET and cond in INPUTS for name in ("same", "cross")]
+        jobs = [(key, name, files) for key, files in sorted(cells_main(a).items()) for name in ("same", "cross")]
     cohort = lambda f: os.path.join(os.path.dirname(f), "cohort_" + os.path.basename(f)[len("emb_"):])
     if a.rule == "tnorm":            # needs the stranger cohort of each run (runs cohort)
         if a.folds:
             sys.exit("error: --rule tnorm is for the main runs (their cohort is the 22 training people)")
         jobs = [(k, n, {s: f for s, f in files.items() if os.path.exists(cohort(f))}) for k, n, files in jobs]
+        for k, n, files in jobs:
+            if not files:
+                print(f"[skip] {', '.join(k)}, {n}: no cohort embeddings at this checkpoint")
         jobs = [j for j in jobs if j[2]]
         if not jobs:
             sys.exit("error: no cohort embeddings found; run the cohort runs first (paper3.py runs cohort)")
-    for (mod, cond), name, files in jobs:
+    for (mod, cond, how), name, files in jobs:
         gseq, pseq = PROTOCOLS[name]
-        closed, aucs, dirs, diag = [], [], {f: [] for f in FARS}, []
+        per_seed = []
         for seed in sorted(files):
-            splits = []                          # (S, candidates, probe subjects, unknown people)
+            networks = []
             for f in (files[seed] if a.folds else [files[seed]]):
                 e = load_emb(f)
                 if a.rule == "tnorm":
                     c = load_emb(cohort(f))
                     e["cohort_feats"], e["cohort_subject"] = c["feats"], c["subject"]
                 if a.folds:
-                    cands = sorted(set(e["subject"][e["seq"] == SEQ_A].tolist()))
-                    for h in sorted(set(e["subject"][e["seq"] == pseq].tolist())):
-                        splits.append(unit_scores(e, gseq, pseq, a, ex, [c for c in cands if c != h])[:3] + ([h],))
+                    seven = sorted(set(e["subject"][e["seq"] == pseq].tolist()))
+                    others = sorted(set(e["subject"][e["seq"] == gseq].tolist()) - set(seven))
+                    unseen = hash_order(others, TEST_SALT + "-distractors")[:N_UNSEEN]
+                    turns = [([h], [s for s in seven if s != h] + unseen) for h in seven]
                 else:
                     test28 = sorted(set(e["subject"].tolist()))
-                    for held in test_folds(test28):
-                        enrolled = [s for s in test28 if s not in held]
-                        splits.append(unit_scores(e, gseq, pseq, a, ex, enrolled)[:3] + (held,))
-            tk, ok, sk, tu, true = [], [], [], [], []
-            for S, cands, psub, held in splits:
-                top, pred, unk = S.max(1), cands[S.argmax(1)], np.isin(psub, held)
-                tu.append(top[unk]); tk.append(top[~unk]); ok.append(pred[~unk] == psub[~unk]); sk.append(psub[~unk])
-                true.append(S[np.where(~unk)[0], np.searchsorted(cands, psub[~unk])])
-            tk, ok, sk, tu, true = map(np.concatenate, (tk, ok, sk, tu, true))
-            closed.append((ok.astype(float), sk))
-            aucs.append(auroc(tk, tu))
-            for f in FARS:
-                tau = np.quantile(tu, 1.0 - f)
-                dirs[f].append(((ok & (tk > tau)).astype(float), sk))
-            # why rejection works or not: the best score of enrolled probes named correctly or
-            # wrongly, against that of unknown probes, and the true person's score itself
-            diag.append(dict(best_correct=float(tk[ok].mean()) if ok.any() else None,
-                             best_wrong=float(tk[~ok].mean()) if (~ok).any() else None,
-                             best_unknown=float(tu.mean()), true_score=float(true.mean()),
-                             auroc_correct_vs_unknown=auroc(tk[ok], tu) if ok.any() else None,
-                             auroc_wrong_vs_unknown=auroc(tk[~ok], tu) if (~ok).any() else None,
-                             auroc_true_vs_unknown=auroc(true, tu)))
-        row = dict(modality=mod, input=cond, protocol=name, seeds=sorted(files),
+                    turns = [(held, [s for s in test28 if s not in held]) for held in test_folds(test28)]
+                splits = []
+                for held, enrolled in turns:
+                    S, cands, psub, _ = unit_scores(e, gseq, pseq, a, ex, enrolled)
+                    top, pred, unk = S.max(1), cands[S.argmax(1)], np.isin(psub, held)
+                    true = S[np.where(~unk)[0], np.searchsorted(cands, psub[~unk])]
+                    splits.append((top[unk], psub[unk], top[~unk], pred[~unk] == psub[~unk], psub[~unk], true))
+                networks.append(splits)
+            per_seed.append(networks)
+        people = np.unique(np.concatenate([np.concatenate([s[1], s[4]]) for nw in per_seed for sp in nw for s in sp]))
+        closed, aucs, prepared, diag = [], [], [], []
+        for networks in per_seed:
+            oks, sks, auc_nw, prep = [], [], [], []
+            for splits in networks:
+                tu, su, tk, ok, sk, true = (np.concatenate([s[i] for s in splits]) for i in range(6))
+                oks.append(ok); sks.append(sk); auc_nw.append(auroc(tk, tu))
+                # why rejection works or not: the best score of enrolled probes named correctly or
+                # wrongly, against that of never-enrolled probes, and the true person's score itself
+                diag.append(dict(best_correct=float(tk[ok].mean()) if ok.any() else None,
+                                 best_wrong=float(tk[~ok].mean()) if (~ok).any() else None,
+                                 best_unknown=float(tu.mean()), true_score=float(true.mean()),
+                                 auroc_correct_vs_unknown=auroc(tk[ok], tu) if ok.any() else None,
+                                 auroc_wrong_vs_unknown=auroc(tk[~ok], tu) if (~ok).any() else None,
+                                 auroc_true_vs_unknown=auroc(true, tu)))
+                prep += held_out([(s[0], np.searchsorted(people, s[1]), s[2], s[3], np.searchsorted(people, s[4]))
+                                  for s in splits])
+            closed.append((np.concatenate(oks).astype(float), np.concatenate(sks)))
+            aucs.append(float(np.mean(auc_nw)))
+            prepared.append(prep)
+        one = np.ones(len(people))
+        point = {f: np.mean([open_rates(p, f, one) for p in prepared], axis=0) for f in CURVE}
+        row = dict(modality=mod, input=cond, network=how, protocol=name, seeds=sorted(files),
                    closed_rank1=float(np.mean([p[0].mean() for p in closed])),
                    closed_interval=interval(closed), auroc=float(np.mean(aucs)), auroc_per_seed=aucs,
+                   det=[dict(fpir_target=f, tpir=float(point[f][0]), fpir=float(point[f][1])) for f in CURVE],
                    diagnosis={k: (float(np.mean([d[k] for d in diag if d[k] is not None]))
                                   if any(d[k] is not None for d in diag) else None) for k in diag[0]})
-        for f in FARS:
-            row[f"dir_far{int(f * 100)}"] = float(np.mean([p[0].mean() for p in dirs[f]]))
-            row[f"dir_far{int(f * 100)}_interval"] = interval(dirs[f])
+        for f in FPIRS:
+            reps = open_boot(prepared, f, len(people))
+            boots[(mod, cond, how, name, f)] = (people, reps, float(point[f][0]))
+            pc = round(100 * f)
+            row[f"tpir_fpir{pc}"] = float(point[f][0])
+            row[f"tpir_fpir{pc}_interval"] = (float(np.percentile(reps, 2.5)), float(np.percentile(reps, 97.5)))
+            row[f"fpir_reached{pc}"] = float(point[f][1])
         rows.append(row)
-    print(f"setting: {setting(a)}; rule {a.rule}; " + ("fold networks, each test person unknown in turn, 27 enrolled"
-                                        if a.folds else "21 enrolled, 7 unknown per split, 4 splits"))
-    print(f"{'modality':8s} {'input':24s} {'protocol':9s} rank-1 enrolled  AUROC   identified at 1% / 10% false acceptance")
+    print(f"setting: {setting(a)}; rule {a.rule}; "
+          + (f"fold networks, each of a fold's 7 never enrolled in turn, the other 6 and {N_UNSEEN} unseen "
+             f"single-session people enrolled" if a.folds else "21 enrolled and 7 never enrolled per split, 4 splits")
+          + "; each threshold from the other splits of the same network")
+    print(f"{'modality':8s} {'input':24s} {'network':22s} {'protocol':9s} rank-1  AUROC   "
+          + "   ".join(f"TPIR at FPIR {round(100 * f)}% [95% interval] (FPIR reached)" for f in FPIRS))
     for r in rows:
-        print(f"{r['modality']:8s} {r['input']:24s} {r['protocol']:9s} {100 * r['closed_rank1']:5.1f}%"
-              f"           {r['auroc']:.3f}   {100 * r['dir_far1']:5.1f}% [{100 * r['dir_far1_interval'][0]:.1f}, "
-              f"{100 * r['dir_far1_interval'][1]:.1f}]  /  {100 * r['dir_far10']:5.1f}% "
-              f"[{100 * r['dir_far10_interval'][0]:.1f}, {100 * r['dir_far10_interval'][1]:.1f}]")
+        print(f"{r['modality']:8s} {r['input']:24s} {r['network']:22s} {r['protocol']:9s} "
+              f"{100 * r['closed_rank1']:5.1f}%  {r['auroc']:.3f}   "
+              + "   ".join(f"{100 * r[f'tpir_fpir{pc}']:5.1f}% [{100 * r[f'tpir_fpir{pc}_interval'][0]:.1f}, "
+                         f"{100 * r[f'tpir_fpir{pc}_interval'][1]:.1f}] ({100 * r[f'fpir_reached{pc}']:.1f}%)"
+                         for pc in (round(100 * f) for f in FPIRS)))
         if a.diagnose:
             d = r["diagnosis"]
             fmt = lambda v, p=3: "n/a" if v is None else f"{v:.{p}f}"
             print(f"    best score: named correctly {fmt(d['best_correct'])}, named wrongly {fmt(d['best_wrong'])}, "
-                  f"unknown {fmt(d['best_unknown'])}; true person's score {fmt(d['true_score'])}; AUROC against "
-                  f"unknown: correct {fmt(d['auroc_correct_vs_unknown'], 2)}, wrong "
+                  f"never enrolled {fmt(d['best_unknown'])}; true person's score {fmt(d['true_score'])}; AUROC "
+                  f"against never enrolled: correct {fmt(d['auroc_correct_vs_unknown'], 2)}, wrong "
                   f"{fmt(d['auroc_wrong_vs_unknown'], 2)}, true person's score {fmt(d['auroc_true_vs_unknown'], 2)}")
-    write_result(a.out, f"reject_E{a.E}_{setting(a)}_{a.rule}{'_folds' if a.folds else ''}",
-                 dict(E=a.E, setting=setting(a), rule=a.rule, folds=a.folds, rows=rows))
+    contrasts = []
+    for (mod, cond, how, name, f), (people, reps, t) in sorted(boots.items()):
+        base = cond[:-len("-rgbmask")] if cond.endswith("-rgbmask") else cond
+        against = []
+        if mod == "rgb":
+            against.append(("colour minus depth", ("depth", base, how, name, f)))
+        if how in nets(a)[1:]:
+            against.append((f"{pair_name(how)} minus triplet", (mod, cond, NET, name, f)))
+        for what, other in against:
+            if other not in boots:
+                continue
+            people2, reps2, t2 = boots[other]
+            if not np.array_equal(people, people2):
+                sys.exit(f"error: {what} for {mod}, {cond}, {how}, {name}: the two cells have different people")
+            d = reps - reps2
+            contrasts.append(dict(contrast=what, modality=mod, input=cond, network=how, protocol=name, fpir=f,
+                                  diff=t - t2, lo=float(np.percentile(d, 2.5)), hi=float(np.percentile(d, 97.5))))
+            print(f"{what}, {mod}, {cond}, {how}, {name}, TPIR at FPIR {round(100 * f)}%: {100 * (t - t2):+.1f} "
+                  f"[{100 * contrasts[-1]['lo']:+.1f}, {100 * contrasts[-1]['hi']:+.1f}]")
+    write_result(a.out, f"reject_{tag_E(a)}_{setting(a)}_{a.rule}{'_folds' if a.folds else ''}",
+                 dict(E=a.E, E_siamese=a.E_siamese, setting=setting(a), rule=a.rule, folds=a.folds,
+                      n_open_boot=N_OPEN_BOOT, rows=rows, contrasts=contrasts))
 
 
 N_PAIRS = 10000          # same-person pairs, and as many different-person pairs, per protocol
@@ -823,12 +1140,13 @@ def draw_pairs(e, gseq, pseq, rng):
 
 def cmd_pairs(a):
     """Verification on random pairs: is an enrolment image and a probe image the same person?
-    The same pairs (fixed seed, chosen by manifest row) are scored for every network. Reported:
-    AUROC of same-person against different-person similarities, with a 95% interval from
-    resampling people (seeds averaged in every replicate), the equal error rate, and colour
-    minus depth in AUROC on identical pairs."""
-    cells = {k: v for k, v in cells_main(a).items() if k[2] == NET}
-    rows, boots = [], {}
+    The same pairs (fixed seed, chosen by manifest row) are scored for every trained network, by
+    the head's logit (siamese) or the cosine (the others). Reported: AUROC of same-person against
+    different-person scores, with a 95% interval from resampling people (seeds averaged in every
+    replicate), the equal error rate, and colour minus depth and each pair-loss network minus
+    triplet in AUROC on identical pairs and identical draws of people."""
+    cells = {k: v for k, v in cells_main(a).items() if k[2] in nets(a)}
+    rows, boots, aucs_of = [], {}, {}
     for (mod, cond, how), files in sorted(cells.items()):
         for name in ("same", "cross"):
             gseq, pseq = PROTOCOLS[name]
@@ -838,8 +1156,8 @@ def cmd_pairs(a):
                 F = e["feats"].astype(np.float32)
                 F /= np.maximum(np.linalg.norm(F, axis=1, keepdims=True), 1e-12)
                 P, same, ps, diff, da, db = draw_pairs(e, gseq, pseq, np.random.default_rng(0))
-                gs = (F[same[:, 0]] * F[same[:, 1]]).sum(1)
-                ds = (F[diff[:, 0]] * F[diff[:, 1]]).sum(1)
+                gs = pair_scores(F, same[:, 0], same[:, 1], head_of(e))
+                ds = pair_scores(F, diff[:, 0], diff[:, 1], head_of(e))
                 aucs.append(auroc(gs, ds)); eers.append(eer(gs, ds))
                 per_seed.append((gs, ps, ds, da, db))
             rng = np.random.default_rng(1)
@@ -849,56 +1167,66 @@ def cmd_pairs(a):
                 reps.append(np.mean([weighted_auroc(gs, c[gp], ds, c[d1] * c[d2])
                                      for gs, gp, ds, d1, d2 in per_seed]))
             reps = np.array(reps)
-            boots[(mod, cond, name)] = reps
-            rows.append(dict(modality=mod, input=cond, protocol=name, seeds=sorted(files),
+            boots[(mod, cond, how, name)] = reps
+            aucs_of[(mod, cond, how, name)] = float(np.mean(aucs))
+            rows.append(dict(modality=mod, input=cond, network=how, protocol=name, seeds=sorted(files),
                              auroc=float(np.mean(aucs)), lo=float(np.percentile(reps, 2.5)),
                              hi=float(np.percentile(reps, 97.5)), eer=float(np.mean(eers)),
                              accuracy_at_eer=float(1 - np.mean(eers)), auroc_per_seed=aucs))
     print(f"random pairs: {N_PAIRS} same-person and {N_PAIRS} different-person pairs per protocol, "
           f"enrolment image against probe image")
-    print(f"{'modality':8s} {'input':16s} {'protocol':8s} AUROC [95% interval]   EER    accuracy at EER")
+    print(f"{'modality':8s} {'input':16s} {'network':22s} {'protocol':8s} AUROC [95% interval]   EER    accuracy at EER")
     for r in rows:
-        print(f"{r['modality']:8s} {r['input']:16s} {r['protocol']:8s} {r['auroc']:.3f} [{r['lo']:.3f}, "
-              f"{r['hi']:.3f}]   {100 * r['eer']:4.1f}%  {100 * r['accuracy_at_eer']:5.1f}%")
+        print(f"{r['modality']:8s} {r['input']:16s} {r['network']:22s} {r['protocol']:8s} {r['auroc']:.3f} "
+              f"[{r['lo']:.3f}, {r['hi']:.3f}]   {100 * r['eer']:4.1f}%  {100 * r['accuracy_at_eer']:5.1f}%")
     diffs = []
-    for (mod, cond, name), reps in sorted(boots.items()):
-        if mod != "rgb" or ("depth", cond, name) not in boots:
-            continue
-        d = reps - boots[("depth", cond, name)]
-        r_c = [r for r in rows if (r["modality"], r["input"], r["protocol"]) == ("rgb", cond, name)][0]
-        r_d = [r for r in rows if (r["modality"], r["input"], r["protocol"]) == ("depth", cond, name)][0]
-        diffs.append(dict(input=cond, protocol=name, diff=r_c["auroc"] - r_d["auroc"],
-                          lo=float(np.percentile(d, 2.5)), hi=float(np.percentile(d, 97.5))))
-        print(f"colour minus depth, AUROC, {cond}, {name}: {diffs[-1]['diff']:+.3f} "
-              f"[{diffs[-1]['lo']:+.3f}, {diffs[-1]['hi']:+.3f}]")
-    write_result(a.out, f"pairs_E{a.E}", dict(E=a.E, n_pairs=N_PAIRS, rows=rows, colour_minus_depth=diffs))
+    for (mod, cond, how, name), reps in sorted(boots.items()):
+        against = []
+        if mod == "rgb":
+            against.append(("colour minus depth", ("depth", cond, how, name)))
+        if how in nets(a)[1:]:
+            against.append((f"{pair_name(how)} minus triplet", (mod, cond, NET, name)))
+        for what, other in against:
+            if other not in boots:
+                continue
+            d = reps - boots[other]
+            diffs.append(dict(contrast=what, modality=mod, input=cond, network=how, protocol=name,
+                              diff=aucs_of[(mod, cond, how, name)] - aucs_of[other],
+                              lo=float(np.percentile(d, 2.5)), hi=float(np.percentile(d, 97.5))))
+            print(f"{what}, AUROC, {mod}, {cond}, {how}, {name}: {diffs[-1]['diff']:+.3f} "
+                  f"[{diffs[-1]['lo']:+.3f}, {diffs[-1]['hi']:+.3f}]")
+    write_result(a.out, f"pairs_{tag_E(a)}", dict(E=a.E, E_siamese=a.E_siamese, n_pairs=N_PAIRS, rows=rows,
+                                                  contrasts=diffs))
 
 
 # ----------------------------------------------------------------------------- run list
 
-def run_lines(group="all"):
+def run_lines(group, net):
+    """The run list of a group for one network; the lists of the pair-loss networks leave out the
+    untrained runs, which have no loss of their own."""
     if group == "inputs":
-        return [f"--kind main --modality {m} --condition {c} --seed {s}"
-                for m in MODALITIES for c in MANIP[m] for s in range(5)]
-    if group == "cohort":        # the stranger cohort for rejection, embedded with each main network
-        return [f"--kind main --modality {m} --condition {c} --seed {s} --cohort"
-                for m in MODALITIES for c in INPUTS for s in range(5)]
-    if group == "rgbmask":       # colour cut out with a mask from the colour image (paper 2's rgbseg)
-        return [f"--kind main --modality rgb --condition {c} --seed {s} --mask-source rgbseg"
-                for c in ("person", "scale_removed", "interior_only") for s in range(5)]
-    if group == "folds":
-        return [f"--kind fold --fold {k} --arm {arm} --modality {m} --condition scale_removed --seed {s}"
-                for m in MODALITIES for arm in ("one", "two") for k in range(4) for s in range(5)]
-    if group == "folds43":       # the 21 from both sessions plus the 22 single-session people
-        return [f"--kind fold --fold {k} --arm two22 --modality {m} --condition scale_removed --seed {s}"
-                for m in MODALITIES for k in range(4) for s in range(5)]
-    L = [f"--kind pilot --fold {k} --modality {m} --condition scale_removed --seed 0"
-         for m in MODALITIES for k in range(3)]
-    L += [f"--kind main --modality {m} --condition {c} --seed {s}"
-          for m in MODALITIES for c in INPUTS for s in range(5)]
-    L += [f"--kind main --modality {m} --condition {c} --seed 0 --epochs 0"
-          for m in MODALITIES for c in INPUTS]
-    return L
+        L = [f"--kind main --modality {m} --condition {c} --seed {s}"
+             for m in MODALITIES for c in MANIP[m] for s in range(5)]
+    elif group == "cohort":      # the stranger cohort for rejection, embedded with each main network
+        L = [f"--kind main --modality {m} --condition {c} --seed {s} --cohort"
+             for m in MODALITIES for c in INPUTS for s in range(5)]
+    elif group == "rgbmask":     # colour cut out with a mask from the colour image (paper 2's rgbseg)
+        L = [f"--kind main --modality rgb --condition {c} --seed {s} --mask-source rgbseg"
+             for c in ("person", "scale_removed", "interior_only") for s in range(5)]
+    elif group == "folds":
+        L = [f"--kind fold --fold {k} --arm {arm} --modality {m} --condition scale_removed --seed {s}"
+             for m in MODALITIES for arm in ("one", "two") for k in range(4) for s in range(5)]
+    elif group == "folds43":     # the 21 from both sessions plus the 22 single-session people
+        L = [f"--kind fold --fold {k} --arm two22 --modality {m} --condition scale_removed --seed {s}"
+             for m in MODALITIES for k in range(4) for s in range(5)]
+    else:
+        L = [f"--kind pilot --fold {k} --modality {m} --condition scale_removed --seed 0"
+             for m in MODALITIES for k in range(3)]
+        L += [f"--kind main --modality {m} --condition {c} --seed {s}"
+              for m in MODALITIES for c in INPUTS for s in range(5)]
+        L += [f"--kind main --modality {m} --condition {c} --seed 0 --epochs 0"
+              for m in MODALITIES for c in INPUTS]
+    return [f"{l} --net {net}" for l in L if net == "triplet" or "--epochs 0" not in l]
 
 
 def main(argv=None):
@@ -907,9 +1235,11 @@ def main(argv=None):
     r = sub.add_parser("runs", help="print a run list")
     r.add_argument("group", nargs="?", default="all",
                    choices=("all", "inputs", "folds", "folds43", "rgbmask", "cohort"))
+    r.add_argument("--net", choices=("triplet",) + PAIR_NETS, required=True)
     t = sub.add_parser("train", help="one run")
     t.add_argument("--prep", required=True)
     t.add_argument("--out", required=True)
+    t.add_argument("--net", choices=("triplet",) + PAIR_NETS, required=True)
     t.add_argument("--kind", choices=("pilot", "main", "fold"), required=True)
     t.add_argument("--fold", type=int, default=0, choices=(0, 1, 2, 3, 4))
     t.add_argument("--arm", choices=("one", "two", "two22"), default="one")
@@ -927,13 +1257,14 @@ def main(argv=None):
     t.add_argument("--no-mixed", dest="mixed", action="store_false", help="float32 (for CPU tests)")
     p = sub.add_parser("pilot")
     p.add_argument("--out", required=True)
-    p = sub.add_parser("pairs", help="verification on random pairs of an enrolment and a probe image")
-    p.add_argument("--out", required=True)
-    p.add_argument("--E", type=int, required=True, choices=CKPTS)
-    for name in ("table", "folds", "reject"):
+    for name in ("table", "folds", "reject", "pairs"):
         p = sub.add_parser(name)
         p.add_argument("--out", required=True)
-        p.add_argument("--E", type=int, required=True, choices=CKPTS)
+        p.add_argument("--E", type=int, required=True, choices=CKPTS, help="checkpoint of the triplet networks")
+        p.add_argument("--E-siamese", type=int, choices=CKPTS,
+                       help="checkpoint of the pair-loss networks; without it they are not scored")
+        if name == "pairs":
+            continue
         p.add_argument("--prep", default=None, help="needed by --full-body and --measure")
         p.add_argument("--unit", choices=("frame", "window", "recording"), default="frame")
         p.add_argument("--full-body", action="store_true")
@@ -945,12 +1276,12 @@ def main(argv=None):
             p.add_argument("--folds", action="store_true", help="the two-session fold networks")
             p.add_argument("--diagnose", action="store_true", help="print why rejection works or not")
             p.add_argument("--rule", choices=("best", "tnorm", "consistency"), default="best",
-                           help="best: the best similarity; tnorm: each similarity against the probe's "
-                                "similarities to the 22 training people (known strangers); consistency: "
-                                "the share of a window's or walk's frames that point to the same person")
+                           help="best: the best score; tnorm: each score against the probe's scores with "
+                                "the 22 training people (known strangers); consistency: the share of a "
+                                "window's or walk's frames that point to the same person")
     a = ap.parse_args(argv)
     if a.cmd == "runs":
-        print("\n".join(run_lines(a.group)))
+        print("\n".join(run_lines(a.group, a.net)))
     elif a.cmd == "train":
         if a.modality == "rgb" and a.condition in ("silhouette", "sil_scaled"):
             sys.exit("error: the silhouettes come from the mask alone and run with --modality depth")
@@ -958,6 +1289,8 @@ def main(argv=None):
             sys.exit("error: the fold experiment has folds 0 to 3")
         if a.mask_source == "rgbseg" and (a.modality != "rgb" or a.condition in ("full", "bg_plate")):
             sys.exit("error: --mask-source rgbseg is for colour inputs that use the person mask")
+        if a.net != "triplet" and not a.epochs:
+            sys.exit("error: an untrained network has no loss of its own; the untrained runs use --net triplet")
         train(a)
     else:
         {"pilot": cmd_pilot, "table": cmd_table, "folds": cmd_folds, "reject": cmd_reject,
