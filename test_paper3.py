@@ -597,6 +597,105 @@ def main():
               and all(r["fallback"] in (None, 0.0) and 0 <= r["lo"] <= r["hi"] <= 1 for r in vw["rows"])
               and all(abs(c["diff"]) < 0.02 for c in vw["contrasts"])
               and os.path.exists(os.path.join(out, "view_width.npz")))
+
+        import io
+        import tarfile
+        import zipfile
+        from PIL import Image
+        zpath = os.path.join(d, "casia.zip")     # 3 people, 4 walks, views 000 and 090, 13 frames each
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+            for p in range(1, 4):
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz") as t:
+                    for walk in ("nm-01", "nm-02", "bg-01", "cl-01"):
+                        for view in ("000", "090"):
+                            for f in range(1, 14):
+                                im = np.zeros((240, 320), np.uint8)
+                                if f == 12:
+                                    im[:] = 255                          # most of the frame
+                                elif f == 13:
+                                    im[100:150, 150:170] = 255           # under a third of the height
+                                elif f != 11:                            # 11 is empty
+                                    im[40:200, 140:160 + 10 * p] = 255   # the width tells who
+                                png = io.BytesIO()
+                                Image.fromarray(im).save(png, format="PNG")
+                                info = tarfile.TarInfo(f"{p:03d}/{walk}/{view}/{p:03d}-{walk}-{view}-{f:03d}.png")
+                                info.size = len(png.getvalue())
+                                t.addfile(info, io.BytesIO(png.getvalue()))
+                z.writestr(f"GaitDatasetB-silh/{p:03d}.tar.gz", buf.getvalue())
+        paper3.main(["casia", "--zip", zpath, "--out", out, "--size", str(S)])
+        cb = np.load(os.path.join(out, "casia_b.npz"))
+        sil = np.zeros((240, 320), bool)
+        sil[40:200, 140:170] = True
+        want = np.packbits(sil[(np.arange(S) * 240) // S][:, (np.arange(S) * 320) // S], axis=1)
+        try:
+            paper3.main(["casia", "--zip", zpath, "--out", out, "--size", str(S)])
+            again = False
+        except SystemExit as x:
+            again = "exists" in str(x)
+        check("casia: 8 of each walk's 10 eligible frames, spread over it, view 000 only (090 is a side view); "
+              "the empty, oversized and short frames left out; masks squashed as the prep's; never overwritten",
+              len(cb["frame"]) == 96 and set(cb["view"]) == {"000"} and int(cb["size"]) == S
+              and sorted(set(cb["frame"].tolist())) == [1, 2, 4, 5, 6, 7, 9, 10]
+              and all(np.array_equal(m, want) for m in cb["mask"][cb["subject"] == "001"]) and again)
+        Xc, posc = paper3.casia_set(argparse.Namespace(out=out), S)
+        width = (Xc[..., 0] > 0).any(1).sum(1)
+        narrow = np.array([width[i] == width[np.concatenate(posc[s])].min() for s in posc for i in np.concatenate(posc[s])])
+        check("casia_set: normalised silhouettes (person 70% of the height, background -1); each person's normal "
+              "walks and bag and coat walks; about half the frames cut at the bottom, which widens them",
+              Xc.shape == (96, S, S, 1) and Xc.dtype == np.float16 and Xc.min() == -1 and Xc.max() <= 1
+              and all(int((x[..., 0] > 0).any(1).sum()) == round(0.7 * S) for x in Xc)
+              and sorted(posc) == ["001", "002", "003"] and all([len(g) for g in posc[s]] == [16, 16] for s in posc)
+              and 0.3 < 1 - narrow.mean() < 0.7)
+        train(prep, out, "--kind main --modality depth --condition sil_scaled --seed 0")    # the triplet baseline
+        pre = paper3.run_lines("casia", "triplet")
+        for line in (pre[0], pre[-1]):
+            train(prep, out, line)
+        e_pre = paper3.load_emb(os.path.join(out, "emb_main_depth_sil_scaled_casia-only_s0_e2.npz"))
+        e_base = paper3.load_emb(os.path.join(out, "emb_main_depth_sil_scaled_random_s0_e2.npz"))
+        log_pre = json.load(open(sorted(glob.glob(os.path.join(out, "run_main_depth_sil_scaled_casia-only_s0_*.json")))[-1]))
+        check("CASIA-B pretraining: CASIA_E epochs of 96 // 32 steps on the 3 people, the 28 embedded after each "
+              "epoch like a main run; ImageNet alone on the silhouettes",
+              paper3.CASIA_E == 2 and log_pre["steps_per_epoch"] == 3 and len(log_pre["epochs"]) == 2
+              and os.path.exists(os.path.join(out, "emb_main_depth_sil_scaled_casia-only_s0_e1.npz"))
+              and np.array_equal(e_pre["rows"], e_base["rows"])
+              and os.path.exists(os.path.join(out, "emb_main_depth_sil_scaled_random-untrained_s0_e0.npz")))
+        src = paper3.build(1, S, 3, pretrained=False, net="triplet")[0]
+        src.load_weights(os.path.join(out, "w_main_depth_sil_scaled_casia-only_s0_e2.weights.h5"))
+        dst = paper3.build(1, S, 22, pretrained=False, net="triplet")[0]
+        paper3.start_from_casia(argparse.Namespace(out=out, seed=0, net="triplet"), dst, 1, S)
+        check("start_from_casia: every layer but the classifier copied from the CASIA-B network; the classifier "
+              "is the 22's",
+              all(np.array_equal(x, y) for ls, ld in zip(src.layers, dst.layers) if ld.name != "cls"
+                  for x, y in zip(ls.get_weights(), ld.get_weights()))
+              and tuple(dst.get_layer("cls").kernel.shape) == (paper3.DIM, 22)
+              and tuple(src.get_layer("cls").kernel.shape) == (paper3.DIM, 3))
+        train(prep, out, paper3.run_lines("casiaft", "triplet")[0])
+        refused = []
+        for line, why in (("--kind main --modality depth --condition sil_scaled --seed 3 --init casia", "missing"),
+                          ("--kind casia --modality depth --condition scale_removed --seed 0", "CASIA-B runs"),
+                          ("--kind pilot --modality depth --condition sil_scaled --seed 0 --init casia", "--init casia"),
+                          ("--kind casia --modality depth --condition sil_scaled --seed 0 --epochs 0", "trains")):
+            try:
+                train(prep, out, line)
+                refused.append(False)
+            except SystemExit as x:
+                refused.append(why in str(x))
+        check("fine-tuning from the CASIA-B network writes the casia network's files; refused without the "
+              "pretrained seed, for another input, outside the main runs, and untrained",
+              os.path.exists(os.path.join(out, "emb_main_depth_sil_scaled_casia_s0_e2.npz")) and all(refused))
+        paper3.main(["table", "--out", out, "--E", "2"])
+        tc = [c for c in latest("table_E2_frame")["pair_minus_triplet"] if c["input"] == "sil_scaled"]
+        paper3.main(["pairs", "--out", out, "--E", "2"])
+        pc = [c for c in latest("pairs_E2")["contrasts"] if c["input"] == "sil_scaled"]
+        check("table and pairs: casia and casia-only minus triplet on the normalised silhouette, seed 0, every "
+              "protocol of each; run lists casia 6 and casiaft 5",
+              sorted((c["network"], c["protocol"]) for c in tc)
+              == sorted((n, p) for n in paper3.PRE_NETS for p in paper3.PROTOCOLS)
+              and all(c["seeds"] == [0] for c in tc)
+              and sorted((c["contrast"], c["protocol"]) for c in pc)
+              == sorted((f"{n} minus triplet", p) for n in paper3.PRE_NETS for p in ("same", "cross"))
+              and len(pre) == 6 and len(paper3.run_lines("casiaft", "triplet")) == 5)
     print("ALL CHECKS HELD" if not FAILS else f"{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)
 

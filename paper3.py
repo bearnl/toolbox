@@ -80,6 +80,11 @@ On Nibi, from ~/projects/def-czarnuch/chenzz/toolbox:
     python paper3.py pairs --out $SCRATCH/paper3/runs --E <E> --E-siamese <S>  # random pairs
     python paper3.py pairs --out $SCRATCH/paper3/runs --E <E> --folds          # ... fold networks
     python paper3.py view --out $SCRATCH/paper3/runs --prep <prep> --E <E>     # view-matched prototypes
+CASIA-B pretraining (depth, normalised silhouette): first, once, on the login node,
+    python paper3.py casia --zip ~/nearline/def-czarnuch/chenzz/rawdata/casia_b/GaitDatasetB-silh.zip \
+        --out $SCRATCH/paper3/runs
+then the runs of group casia, then those of casiaft; table and pairs score casia and
+casia-only against triplet.
 Without --E-siamese only the triplet networks are scored; with it every other network is
 scored at S and compared with the triplet network. table, folds and reject also take
 --prep $SCRATCH/hiride2/prep with:
@@ -116,7 +121,16 @@ their own):
                 21 from the first session only (arm one) or from both sessions (arm two),
                 equal frames per person, depth and colour, normalised person, 5 seeds; the
                 7 are matched among 28 candidates (themselves and 21 of the 22)
-Every trained run trains 20 epochs and keeps weights and embeddings after 5, 10, 15 and 20;
+    casia    6  CASIA-B pretraining, triplet, depth normalised silhouette (sil_scaled), seeds 0
+                to 4, CASIA_E epochs with weights and embeddings of the 28 after each (the
+                network casia-only): 124 people, normal walks against bag and coat walks in
+                every batch, half the frames cut at the bottom (casia_set); and ImageNet alone
+                on the silhouettes (untrained, seed 0)
+    casiaft  5  the main runs of the normalised silhouette, seeds 0 to 4, each starting from
+                the CASIA-B network of its seed after CASIA_E epochs (the network casia)
+Every trained run but the CASIA-B pretraining (CASIA_E epochs, checkpoints 1 to CASIA_E, its
+network casia-only scored at CASIA_E) trains 20 epochs and keeps weights and embeddings after
+5, 10, 15 and 20;
 a Siamese run stores its head with every embedding file. A run whose last file exists is
 skipped; nothing is overwritten.
 """
@@ -155,6 +169,13 @@ MANIP = {"depth": ("person", "bg_hole", "bg_plate", "person_centred", "silhouett
                    "interior_only"),
          "rgb": ("person", "bg_hole", "bg_plate", "person_centred", "interior_only")}
 ALL_INPUTS = INPUTS + MANIP["depth"]
+PRE_NETS = ("casia", "casia-only")  # CASIA-B pretraining, then the 22 (casia); pretraining alone (casia-only)
+CASIA_FILE = "casia_b.npz"         # CASIA-B's silhouettes in one file, in --out (paper3.py casia)
+CASIA_VIEWS = ("000", "018", "036", "054", "126", "144", "162", "180")   # not the side views 072-108,
+                                   # which BIWI rarely shows; both ends of the circle, so front or back does not matter
+CASIA_PER_WALK = 8                 # eligible frames per walk and view, spread over the walk
+CASIA_E = 2                        # pretraining epochs (an epoch is frames // 32 steps)
+CUT = (0.55, 0.95)                 # half the CASIA-B frames keep only this share of the person's height
 PROTOCOLS = {                      # name: (gallery sequence, probe sequence)
     "same": (SEQ_STILL, SEQ_WALK),          # same session, primary
     "cross": (SEQ_A, SEQ_WALK),             # across sessions, primary
@@ -257,7 +278,7 @@ def eval_rows(man, keep, a):
             rows += [g, p]
             role += ["g"] * len(g) + ["p"] * len(p)
         return np.concatenate(rows), np.array(role)
-    if a.kind == "main":
+    if a.kind in ("main", "casia"):
         r = np.where(keep & np.isin(man["subject"], test28))[0]
     else:
         held = test_folds(test28)[a.fold]
@@ -402,9 +423,11 @@ def embed(fn, X, bs=64):
 
 
 def run_tag(a):
-    kind = {"main": "main", "pilot": f"pilot{a.fold}", "fold": f"fold{a.fold}_{a.arm}"}[a.kind]
+    kind = {"main": "main", "casia": "main", "pilot": f"pilot{a.fold}", "fold": f"fold{a.fold}_{a.arm}"}[a.kind]
     if not a.epochs:
         how = f"{a.init}-untrained"
+    elif a.kind == "casia":
+        how = PRE_NETS[1]
     else:
         how = a.init if a.net == "triplet" else f"{a.init}-{a.net}"
     cond = a.condition + ("-rgbmask" if a.mask_source == "rgbseg" else "")
@@ -419,6 +442,102 @@ def save_emb(path, F, rows, role, man, head=None):
     np.savez(tmp, rows=rows, role=role, subject=man["subject"][rows], seq=man["seq"][rows],
              frame=man["frame"][rows], feats=F.astype(np.float16), **extra)
     os.replace(tmp, path)          # the final name never existed: train() checks first
+
+
+def cmd_casia(a):
+    """CASIA-B's silhouettes as one file, CASIA_FILE in --out, read from the zip as it is
+    (nothing extracted; no TensorFlow, for the login node). For each person, walk (6 normal, 2
+    with a bag, 2 in a coat) and view in CASIA_VIEWS: CASIA_PER_WALK eligible frames spread over
+    the walk, eligible as BIWI's (at least 2000 / (640 x 480) of the frame is the person and at
+    most a quarter) and with the person at least a third of the frame's height. The mask is
+    resized to --size with the prep's nearest rule, the 4:3 frame squashed as BIWI's, and its
+    bits are packed."""
+    import io
+    import tarfile
+    import zipfile
+    from PIL import Image
+    path = os.path.join(a.out, CASIA_FILE)
+    if os.path.exists(path):
+        sys.exit(f"error: {path} exists")
+    os.makedirs(a.out, exist_ok=True)
+    S, keep, n_read, n_ok = a.size, dict(mask=[], subject=[], walk=[], view=[], frame=[]), 0, 0
+    with zipfile.ZipFile(os.path.expanduser(a.zip)) as z:
+        for name in sorted(n for n in z.namelist() if n.endswith(".tar.gz")):
+            walks = {}
+            with tarfile.open(fileobj=z.open(name), mode="r|gz") as t:
+                for m in t:
+                    p = m.name.split("/")
+                    if m.isfile() and len(p) == 4 and p[3].endswith(".png") and p[2] in CASIA_VIEWS:
+                        walks.setdefault((p[0], p[1], p[2]), []).append(
+                            (int(p[3][:-4].rsplit("-", 1)[1]), t.extractfile(m).read()))
+            for (subj, walk, view), frames in sorted(walks.items()):
+                ok = []
+                for f, png in sorted(frames):
+                    m = np.asarray(Image.open(io.BytesIO(png)).convert("L")) > 127
+                    rows = np.where(m.any(1))[0]
+                    n_read += 1
+                    if (2000 / (640 * 480) <= m.mean() <= 0.25 and len(rows)
+                            and rows[-1] - rows[0] + 1 >= m.shape[0] / 3):
+                        ok.append((f, m))
+                n_ok += len(ok)
+                for f, m in [ok[i] for i in spread(len(ok), min(CASIA_PER_WALK, len(ok)))]:
+                    h, w = m.shape
+                    small = m[(np.arange(S) * h) // S][:, (np.arange(S) * w) // S]
+                    for k, v in zip(keep, (np.packbits(small, axis=1), subj, walk, view, f)):
+                        keep[k].append(v)
+            print(f"[casia] {name}: {len(keep['frame'])} frames kept so far", flush=True)
+    np.savez(path + ".part.npz", size=np.array(S), **{k: np.array(v) for k, v in keep.items()})
+    os.replace(path + ".part.npz", path)
+    print(f"[written] {path}: {len(set(keep['subject']))} people, {n_read} frames read in {len(CASIA_VIEWS)} views, "
+          f"{n_ok} eligible, {len(keep['frame'])} kept")
+
+
+def casia_set(a, S):
+    """(images, {person: [positions of the normal walks, positions of the bag and coat walks]})
+    of CASIA_FILE in --out, made into BIWI's normalised silhouette (sil_scaled) in [-1, 1],
+    float16; each person's frames ordered by walk, view and frame. Half the frames, drawn once
+    and the same for every seed, first lose the person below a share of its height drawn from
+    CUT, like BIWI's people cut off by the bottom of the frame (48% of the Walking probes)."""
+    from hiride_train import apply_mask_condition
+    d = np.load(os.path.join(a.out, CASIA_FILE))
+    if int(d["size"]) != S:
+        sys.exit(f"error: {CASIA_FILE} holds {int(d['size'])}-pixel masks and the prep {S}")
+    masks, subj, walk = d["mask"], d["subject"], d["walk"]
+    order = np.lexsort((d["frame"], d["view"], walk, subj))
+    rng = np.random.default_rng(0)
+    cut = np.where(rng.random(len(subj)) < 0.5, rng.uniform(CUT[0], CUT[1], len(subj)), 1.0)
+    X, zero = np.empty((len(order), S, S, 1), np.float16), np.zeros((S, S, 1), np.float32)
+    for i, k in enumerate(order):
+        m = np.unpackbits(masks[k], axis=1)[:, :S]
+        rows = np.where(m.any(1))[0]
+        if cut[k] < 1:
+            m[rows[0] + int(cut[k] * (rows[-1] - rows[0] + 1)):] = 0
+        X[i] = apply_mask_condition(zero, m, "sil_scaled", 0.0) * 2.0 - 1.0
+    subj, normal = subj[order], np.char.startswith(walk[order].astype(str), "nm")
+    pos = {}
+    for s in np.unique(subj):
+        idx = np.where(subj == s)[0]
+        pos[str(s)] = [g for g in (idx[normal[idx]], idx[~normal[idx]]) if len(g)]
+    print(f"[casia] {len(pos)} people, {len(X)} frames, {100 * np.mean(cut < 1):.0f}% cut at the bottom")
+    return X, pos
+
+
+def start_from_casia(a, model, ch, size):
+    """Copy the CASIA-B network of this seed (its weights after CASIA_E epochs) into model, every
+    layer but the classifier, which stays new for the training people."""
+    path = os.path.join(a.out, f"w_main_depth_sil_scaled_{PRE_NETS[1]}_s{a.seed}_e{CASIA_E}.weights.h5")
+    if not os.path.exists(path):
+        sys.exit(f"error: {path} missing: run the CASIA-B pretraining of seed {a.seed} first (runs casia)")
+    n = len(np.unique(np.load(os.path.join(a.out, CASIA_FILE))["subject"]))
+    src = build(ch, size, n, pretrained=False, net=a.net)[0]
+    src.load_weights(path)
+    names = [d.name for d in model.layers]
+    if len(src.layers) != len(model.layers) or names.count("cls") != 1:
+        sys.exit("error: the CASIA-B network and this network differ in their layers")
+    for s, d in zip(src.layers, model.layers):
+        if d.name != "cls":
+            d.set_weights(s.get_weights())
+    print(f"[init] every layer but the classifier from {path}")
 
 
 def embed_cohort(a, tag):
@@ -483,11 +602,18 @@ def train(a):
     Xe = load_images(shards, plates, man, erows, a, dtype=np.float16)  # loaded once
     print(f"[eval] {tag}: {len(erows)} frames to embed, loaded in {time.time() - t0:.0f} s", flush=True)
 
-    tp = training_people(man, keep, a) if a.epochs else {}
-    labels = {s: i for i, s in enumerate(sorted(tp))}
     size = next(iter(shards[0].values())).shape[1]
+    if a.kind == "casia":                        # CASIA-B's people instead of the 22
+        X, pos = casia_set(a, size)
+        who = sorted(pos)
+    else:
+        tp = training_people(man, keep, a) if a.epochs else {}
+        who = sorted(tp)
+    labels = {s: i for i, s in enumerate(who)}
     ch = 3 if a.modality == "rgb" else 1
     model, head, backbone = build(ch, size, len(labels), pretrained=(a.init == "imagenet"), net=a.net)
+    if a.init == "casia":
+        start_from_casia(a, model, ch, size)
 
     if not a.epochs:                             # no training: pooled backbone features
         save_emb(last, embed(lambda x: backbone(x, training=False), Xe), erows, role, man)
@@ -496,18 +622,18 @@ def train(a):
         print(f"[done] {tag}: {len(erows)} frames embedded without training")
         return
 
-    who = sorted(tp)
-    trows = np.concatenate([r for s in who for r in tp[s]])
-    X = load_images(shards, plates, man, trows, a, dtype=np.float16)
-    pos, at = {}, 0                              # per person, the positions of each session in X
-    for s in who:
-        pos[s] = []
-        for r in tp[s]:
-            pos[s].append(np.arange(at, at + len(r)))
-            at += len(r)
-    steps = len(trows) // (P_PEOPLE * K_FRAMES)
+    if a.kind != "casia":
+        trows = np.concatenate([r for s in who for r in tp[s]])
+        X = load_images(shards, plates, man, trows, a, dtype=np.float16)
+        pos, at = {}, 0                          # per person, the positions of each session in X
+        for s in who:
+            pos[s] = []
+            for r in tp[s]:
+                pos[s].append(np.arange(at, at + len(r)))
+                at += len(r)
+    steps = len(X) // (P_PEOPLE * K_FRAMES)
     rng = np.random.default_rng(a.seed)
-    print(f"[train] {tag}: {len(who)} people, {len(trows)} frames, {steps} steps per epoch")
+    print(f"[train] {tag}: {len(who)} people, {len(X)} frames, {steps} steps per epoch")
 
     def pick(r, k):        # k frames spread over the recording in time: one per segment
         return [rng.choice(seg) if len(seg) else rng.choice(r) for seg in np.array_split(r, k)]
@@ -723,21 +849,22 @@ def setting(a):
 
 
 def nets(a):
-    """The trained networks scored, by their name in file names: triplet at --E, and the
-    other networks at --E-siamese when it is given."""
-    return [NET] + ([f"{NET}-{n}" for n in OTHER_NETS] if a.E_siamese is not None else [])
+    """The trained networks scored, by their name in file names: triplet at --E, the CASIA-B
+    networks (triplet after CASIA-B pretraining at --E, the pretraining alone at CASIA_E) where
+    they exist, and the other networks at --E-siamese when it is given."""
+    return [NET, *PRE_NETS] + ([f"{NET}-{n}" for n in OTHER_NETS] if a.E_siamese is not None else [])
 
 
 def epoch_of(a, how):
     """The checkpoint scored for a trained network (None for one of the others without
     --E-siamese)."""
-    return a.E if how == NET else a.E_siamese
+    return {NET: a.E, PRE_NETS[0]: a.E, PRE_NETS[1]: CASIA_E}.get(how, a.E_siamese)
 
 
 def pair_name(how):
     """A network's name without the initialisation (siamese, pairbce, contrastive, identity,
-    pairbce-f)."""
-    return how[len(NET) + 1:]
+    pairbce-f; casia and casia-only as they are)."""
+    return how[len(NET) + 1:] if how.startswith(NET + "-") else how
 
 
 def tag_E(a):
@@ -1451,6 +1578,13 @@ def run_lines(group, net):
     elif group == "folds43":     # the 21 from both sessions plus the 22 single-session people
         L = [f"--kind fold --fold {k} --arm two22 --modality {m} --condition scale_removed --seed {s}"
              for m in MODALITIES for k in range(4) for s in range(5)]
+    elif group == "casia":       # CASIA-B pretraining (after paper3.py casia); ImageNet alone on the silhouettes
+        ck = ",".join(str(e) for e in range(1, CASIA_E + 1))
+        L = [f"--kind casia --modality depth --condition sil_scaled --seed {s} --epochs {CASIA_E} --ckpts {ck}"
+             for s in range(5)]
+        L += ["--kind main --modality depth --condition sil_scaled --seed 0 --epochs 0"]
+    elif group == "casiaft":     # the 22 as the main runs, starting from the CASIA-B network of the same seed
+        L = [f"--kind main --modality depth --condition sil_scaled --seed {s} --init casia" for s in range(5)]
     else:
         L = [f"--kind pilot --fold {k} --modality {m} --condition scale_removed --seed 0"
              for m in MODALITIES for k in range(3)]
@@ -1458,6 +1592,8 @@ def run_lines(group, net):
               for m in MODALITIES for c in INPUTS for s in range(5)]
         L += [f"--kind main --modality {m} --condition {c} --seed 0 --epochs 0"
               for m in MODALITIES for c in INPUTS]
+    if group in ("casia", "casiaft") and net != "triplet":
+        return []                # the CASIA-B runs are triplet runs
     return [f"{l} --net {net}" for l in L if net == "triplet" or "--epochs 0" not in l]
 
 
@@ -1466,13 +1602,15 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("runs", help="print a run list")
     r.add_argument("group", nargs="?", default="all",
-                   choices=("all", "inputs", "folds", "folds43", "rgbmask", "cohort", "cohortdepth", "depth"))
+                   choices=("all", "inputs", "folds", "folds43", "rgbmask", "cohort", "cohortdepth", "depth",
+                            "casia", "casiaft"))
     r.add_argument("--net", choices=("triplet",) + OTHER_NETS, required=True)
     t = sub.add_parser("train", help="one run")
     t.add_argument("--prep", required=True)
     t.add_argument("--out", required=True)
     t.add_argument("--net", choices=("triplet",) + OTHER_NETS, required=True)
-    t.add_argument("--kind", choices=("pilot", "main", "fold"), required=True)
+    t.add_argument("--kind", choices=("pilot", "main", "fold", "casia"), required=True,
+                   help="casia: train on CASIA-B's people (paper3.py casia first), embed the 28 as main")
     t.add_argument("--fold", type=int, default=0, choices=(0, 1, 2, 3, 4))
     t.add_argument("--arm", choices=("one", "two", "two22"), default="one")
     t.add_argument("--modality", choices=MODALITIES, required=True)
@@ -1480,7 +1618,8 @@ def main(argv=None):
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--epochs", type=int, default=20)
     t.add_argument("--ckpts", type=lambda s: tuple(int(x) for x in s.split(",")), default=CKPTS)
-    t.add_argument("--init", choices=("imagenet", "random"), default="imagenet")
+    t.add_argument("--init", choices=("imagenet", "random", "casia"), default="imagenet",
+                   help="casia: start from the CASIA-B network of the same seed")
     t.add_argument("--cohort", action="store_true",
                    help="instead of training: embed the 22 training people with this run's saved network")
     t.add_argument("--cohort-e", type=int, default=5, help="the checkpoint the cohort is embedded with")
@@ -1489,6 +1628,10 @@ def main(argv=None):
     t.add_argument("--no-mixed", dest="mixed", action="store_false", help="float32 (for CPU tests)")
     p = sub.add_parser("pilot")
     p.add_argument("--out", required=True)
+    p = sub.add_parser("casia", help="CASIA-B's silhouettes as one file, from the zip")
+    p.add_argument("--zip", required=True, help="GaitDatasetB-silh.zip")
+    p.add_argument("--out", required=True)
+    p.add_argument("--size", type=int, default=256, help="the image size of the prep")
     p = sub.add_parser("view", help="does matching the view help")
     p.add_argument("--out", required=True)
     p.add_argument("--prep", required=True, help="the depth and mask shards the views come from")
@@ -1529,10 +1672,15 @@ def main(argv=None):
             sys.exit("error: --mask-source rgbseg is for colour inputs that use the person mask")
         if a.net != "triplet" and not a.epochs:
             sys.exit("error: an untrained network has no loss of its own; the untrained runs use --net triplet")
+        if "casia" in (a.kind, a.init) and (a.modality, a.condition, a.net, a.mask_source) != (
+                "depth", "sil_scaled", "triplet", "user"):
+            sys.exit("error: the CASIA-B runs are --modality depth --condition sil_scaled --net triplet")
+        if (a.init == "casia" and a.kind != "main") or ("casia" in (a.kind, a.init) and not a.epochs):
+            sys.exit("error: CASIA-B pretraining is --kind casia and trains; --init casia is for trained --kind main runs")
         train(a)
     else:
         {"pilot": cmd_pilot, "table": cmd_table, "folds": cmd_folds, "reject": cmd_reject,
-         "pairs": cmd_pairs, "view": cmd_view}[a.cmd](a)
+         "pairs": cmd_pairs, "view": cmd_view, "casia": cmd_casia}[a.cmd](a)
 
 
 if __name__ == "__main__":
