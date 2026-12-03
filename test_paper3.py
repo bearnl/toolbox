@@ -149,6 +149,16 @@ def main():
           "different-person image within 0.8, averaged; margins 0.15 on either side of 1 - 0.35; both terms act here",
           abs(paper3.POS_MARGIN - 0.5) < 1e-12 and abs(paper3.NEG_MARGIN - 0.8) < 1e-12
           and pull.sum() > 0 and push.sum() > 0 and abs(got - float(np.mean(pull + push))) < 1e-4)
+    ff, fb_, yy = tf.constant(fc), tf.constant(f), tf.constant(y)
+    own = {n: float(paper3.own_loss(n, ff, fb_, yy, None))
+           for n in ("triplet", "contrastive", "pairbce", "pairbce-f", "identity")}
+    check("own loss of each network: triplet's on the features before the batch normalisation, contrastive's and "
+          "pairbce's on the batch-normalised ones, pairbce-f pairbce's on the features before it, identity none",
+          abs(own["triplet"] - float(paper3.batch_hard(ff, yy))) < 1e-6
+          and abs(own["contrastive"] - float(paper3.contrastive(fb_, yy))) < 1e-6
+          and abs(own["pairbce"] - float(paper3.pair_loss(fb_, yy, None))) < 1e-6
+          and abs(own["pairbce-f"] - float(paper3.pair_loss(ff, yy, None))) < 1e-6
+          and abs(own["pairbce-f"] - own["pairbce"]) > 1e-3 and own["identity"] == 0.0)
     sm, sh, _ = paper3.build(1, 32, 3, pretrained=False, net="siamese")
     k0 = sh.kernel.numpy()[:, 0].copy()
     mixed = np.linspace(-1, 1, paper3.DIM, dtype=np.float32)
@@ -168,8 +178,9 @@ def main():
           np.abs(fb.mean(0)).max() < 1e-4 and not bn.center and not bn.scale
           and len(sm.trainable_variables) == len(tm.trainable_variables) - 1
           and [tuple(o.shape) for o in so] == [tuple(o.shape) for o in to] == [(12, paper3.DIM), (12, paper3.DIM), (12, 3)])
-    built = [paper3.build(1, 32, 3, pretrained=False, net=n) for n in ("pairbce", "contrastive")]
-    check("pairbce and contrastive: the triplet network's layers (BNNeck, same trainable weights) and no head",
+    built = [paper3.build(1, 32, 3, pretrained=False, net=n) for n in ("pairbce", "contrastive") + paper3.ABLATION_NETS]
+    check("pairbce, contrastive, identity and pairbce-f: the triplet network's layers (BNNeck, same trainable "
+          "weights) and no head",
           all(h is None and m.get_layer("bnneck").scale and len(m.trainable_variables) == len(tm.trainable_variables)
               for m, h, _ in built))
     splits = [(np.array([5.0, 5.0]), np.array([0, 0]), np.array([3.0]), np.array([True]), np.array([1])),
@@ -198,6 +209,14 @@ def main():
           set(lists) == {"siamese", "pairbce", "contrastive"}
           and all(len(L) == 221 and not any("--epochs 0" in l for l in L) and all(l.endswith(f"--net {n}") for l in L)
                   for n, L in lists.items()))
+    check("run lists of the ablations: depth main runs, full frame and normalised person x 5 seeds (10), and the "
+          "cohort of each depth main network at epochs 5 and 10 (20)",
+          all(len(paper3.run_lines("depth", n)) == 10
+              and all("--kind main --modality depth" in l for l in paper3.run_lines("depth", n))
+              for n in paper3.ABLATION_NETS)
+          and all(len(L) == 20 and all("--modality depth" in l and "--cohort --cohort-e" in l for l in L)
+                  and sum(" --cohort-e 10 " in l for l in L) == 10 and sum(" --cohort-e 5 " in l for l in L) == 10
+                  for L in (paper3.run_lines("cohortdepth", n) for n in ("triplet",) + paper3.PAIR_NETS)))
 
     with tempfile.TemporaryDirectory() as d:
         prep, out = os.path.join(d, "prep"), os.path.join(d, "out")
@@ -247,7 +266,7 @@ def main():
                     train(prep, out, f"--kind pilot --fold {k} --modality {m} --condition scale_removed --seed 0", n)
             for s in (0, 1):
                 train(prep, out, f"--kind main --modality depth --condition scale_removed --seed {s}", n)
-        for n in paper3.PAIR_NETS:
+        for n in paper3.OTHER_NETS:
             try:
                 train(prep, out, "--kind main --modality depth --condition full --seed 0 --epochs 0", n)
                 check(f"an untrained {n} run is refused", False)
@@ -463,6 +482,26 @@ def main():
               and [sum(c["contrast"] == f"{n} minus triplet" for c in ps["contrasts"]) for n in paper3.PAIR_NETS]
               == [4, 2, 2]
               and all(0 <= r["auroc"] <= 1 for r in ps["rows"]))
+        for n in paper3.ABLATION_NETS:
+            for s in (0, 1):
+                train(prep, out, f"--kind main --modality depth --condition scale_removed --seed {s}", n)
+        li = json.load(open(sorted(glob.glob(os.path.join(
+            out, "run_main_depth_scale_removed_random-identity_s0_*.json")))[-1]))
+        lf = json.load(open(sorted(glob.glob(os.path.join(
+            out, "run_main_depth_scale_removed_random-pairbce-f_s0_*.json")))[-1]))
+        check("identity logs only the identification loss, which is the loss it is trained on; pairbce-f logs its "
+              "pair loss and the identification loss, which sum to its loss",
+              "pair" not in li and "triplet" not in li and len(li["epochs"]) == len(li["identity"]) == 2
+              and all(abs(t - v) < 1e-5 for t, v in zip(li["epochs"], li["identity"]))
+              and len(lf["pair"]) == 2
+              and all(abs(t - u - v) < 1e-5 for t, u, v in zip(lf["epochs"], lf["pair"], lf["identity"])))
+        paper3.main(["table", "--out", out, "--E", "2", "--E-siamese", "2"])
+        ta = latest("table_E2_S2_frame")
+        check("table with the ablation networks: identity and pairbce-f scored by the cosine in depth, normalised "
+              "person, x 4 protocols, and each set against triplet",
+              all(sum(r["network"] == f"random-{n}" for r in ta["rows"]) == 4
+                  and sum(c["network"] == f"random-{n}" and c["modality"] == "depth" and c["input"] == "scale_removed"
+                          for c in ta["pair_minus_triplet"]) == 4 for n in paper3.ABLATION_NETS))
         A3 = paper3.training_people(man, keep, argparse.Namespace(kind="fold", fold=0, arm="two22"))
         train22 = paper3.people(man)[0]
         m = int(np.median([sum(map(len, A2[s])) for s in A2]))
@@ -477,6 +516,21 @@ def main():
         check("folds with the 7-person gallery: arms one, two and two22 and their differences",
               {"depth_one", "depth_two", "depth_two22", "depth_two_minus_one", "depth_two22_minus_two"} <= set(g7)
               and all(0 <= g7[k]["rank1"] <= 1 for k in ("depth_one", "depth_two", "depth_two22")))
+        paper3.main(["pairs", "--out", out, "--E", "2", "--folds"])
+        pf = latest("pairs_E2_folds")
+        q1 = paper3.draw_pairs(paper3.load_emb(os.path.join(out, "emb_fold1_one_depth_scale_removed_random_s0_e2.npz")),
+                               "Training", "Testing/Walking", np.random.default_rng(0))
+        q2 = paper3.draw_pairs(paper3.load_emb(os.path.join(out, "emb_fold1_two22_depth_scale_removed_random_s0_e2.npz")),
+                               "Training", "Testing/Walking", np.random.default_rng(0))
+        check("pairs with the fold networks: depth arms one, two and two22 x 2 protocols, AUROC and EER in [0, 1], "
+              "each arm against the others; the arms score identical pairs, drawn among a fold's 7 people",
+              sorted((r["input"], r["protocol"]) for r in pf["rows"])
+              == sorted((f"scale_removed, arm {arm}", p) for arm in ("one", "two", "two22") for p in ("same", "cross"))
+              and all(0 <= r["lo"] <= r["hi"] <= 1 and 0 <= r["auroc"] <= 1 and 0 <= r["eer"] <= 1 for r in pf["rows"])
+              and sorted(c["contrast"] for c in pf["contrasts"])
+              == sorted(["arm two minus arm one", "arm two22 minus arm two", "arm two22 minus arm one"] * 2)
+              and all(np.array_equal(x, y) for x, y in zip(q1, q2)) and len(q1[0]) == 7
+              and set(q1[0]) == set(paper3.test_folds(paper3.people(man)[1])[1]))
         for line in ("depth --condition scale_removed --seed 0", "depth --condition scale_removed --seed 1",
                      "rgb --condition scale_removed --seed 0"):
             train(prep, out, f"--kind main --modality {line} --cohort --cohort-e 2")
@@ -484,6 +538,18 @@ def main():
         check("cohort: the 22 training people's first-session frames, embedded with the saved network",
               sorted(set(c0["subject"])) == paper3.people(man)[0] and set(c0["seq"]) == {"Training"}
               and len(c0["rows"]) == 22 * 40)
+        cf = paper3.load_emb(os.path.join(out, "cohortf_main_depth_scale_removed_random_s0_e2.npz"))
+        tw, _, _ = paper3.build(1, S, 22, pretrained=False, net="triplet")
+        tw.load_weights(os.path.join(out, "w_main_depth_scale_removed_random_s0_e2.weights.h5"))
+        Xc = paper3.load_images(open_shards(prep, "depth"), None, man, c0["rows"][:16],
+                                argparse.Namespace(modality="depth", condition="scale_removed"), dtype=np.float16)
+        got = cf["feats"][:16].astype(np.float32)
+        to_f = float(np.abs(paper3.embed(lambda x: tw(x, training=False)[0], Xc) - got).max())
+        to_bn = float(np.abs(paper3.embed(paper3.match_features(tw), Xc) - got).max())
+        check(f"cohortf: the same frames as cohort_, and the saved network's features before the batch "
+              f"normalisation, L2-normalised (largest difference {to_f:.1e} from them, {to_bn:.1e} from the "
+              f"matching features)",
+              np.array_equal(cf["rows"], c0["rows"]) and to_f < 1e-3 < to_bn)
         before = sorted(os.listdir(out))
         train(prep, out, "--kind main --modality depth --condition scale_removed --seed 0 --cohort --cohort-e 2")
         check("a cohort that exists is skipped", sorted(os.listdir(out)) == before)
@@ -502,6 +568,35 @@ def main():
             check("rule consistency refuses single frames", False)
         except SystemExit as x:
             check("rule consistency refuses single frames", "window or recording" in str(x))
+
+        dep, msk = np.full((256, 256), 3000, np.uint16), np.zeros((256, 256), np.uint8)
+        msk[40:200, 100:150] = 1
+        w1 = paper3.torso_width(dep, msk)
+        msk[:, 125:150] = 0
+        w2 = paper3.torso_width(dep, msk)
+        msk[:, :125] = 1
+        check("torso width: 50 shard pixels of 256 at 3 m are 50 x 2.5 x 3000 / 575.816 mm, half as many half "
+              "as wide; nan at the side of the frame",
+              abs(w1 - 50 * 2.5 * 3000 / 575.816) < 0.5 and abs(w2 - w1 / 2) < 0.5
+              and np.isnan(paper3.torso_width(dep, msk)))
+        Gv = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1]], np.float32)
+        cands, Sv, fb = paper3.matched_scores(Gv, np.array(["a", "a", "b"]), np.array([1.0, 0.55, 1.0]),
+                                              np.array([[0, 1, 0], [1, 0, 0]], np.float32), np.array([0.55, np.nan]))
+        check("view-matched prototype: a probe turned side-on meets a's side-on frame; b, with no such frame, "
+              "and the probe without a view use every frame; 3 of 4 pairs fell back",
+              list(cands) == ["a", "b"] and np.allclose(Sv, [[1, 0], [2 ** -0.5, 0]], atol=1e-6) and abs(fb - 0.75) < 1e-9)
+        paper3.main(["view", "--out", out, "--prep", prep, "--E", "2"])
+        vw = latest("view_E2")
+        n_all = {(r["modality"], r["input"], r["protocol"]): r["n_probes"] for r in vw["rows"] if r["rule"] == "all"}
+        check("view on the synthetic prep, whose masks all have one width: every frame faces the camera, so the "
+              "facing probes are all probes, nothing falls back, and matched equals all; 4 cells x 2 protocols x "
+              "4 rules, 2 contrasts each; the widths are kept",
+              len(vw["rows"]) == 32 and len(vw["contrasts"]) == 16
+              and all(v["facing"] == 1.0 and v["no_ratio"] == 0.0 for v in vw["views"].values())
+              and all(r["n_probes"] == n_all[(r["modality"], r["input"], r["protocol"])] for r in vw["rows"])
+              and all(r["fallback"] in (None, 0.0) and 0 <= r["lo"] <= r["hi"] <= 1 for r in vw["rows"])
+              and all(abs(c["diff"]) < 0.02 for c in vw["contrasts"])
+              and os.path.exists(os.path.join(out, "view_width.npz")))
     print("ALL CHECKS HELD" if not FAILS else f"{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)
 
