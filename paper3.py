@@ -83,8 +83,9 @@ On Nibi, from ~/projects/def-czarnuch/chenzz/toolbox:
 CASIA-B pretraining (depth, normalised silhouette): first, once, on the login node,
     python paper3.py casia --zip ~/nearline/def-czarnuch/chenzz/rawdata/casia_b/GaitDatasetB-silh.zip \
         --out $SCRATCH/paper3/runs
-then the runs of group casia, then those of casiaft; table and pairs score casia and
-casia-only against triplet.
+then the runs of group casia, then those of casiaft (and scratch, then scratchft); table and
+pairs score casia, casia-only and the scratch networks against triplet, and scratch-casia and
+scratch-casia-only also against scratch.
 Without --E-siamese only the triplet networks are scored; with it every other network is
 scored at S and compared with the triplet network. table, folds and reject also take
 --prep $SCRATCH/hiride2/prep with:
@@ -128,9 +129,16 @@ their own):
                 on the silhouettes (untrained, seed 0)
     casiaft  5  the main runs of the normalised silhouette, seeds 0 to 4, each starting from
                 the CASIA-B network of its seed after CASIA_E epochs (the network casia)
+    scratch 10  paper 2's CNN trained from scratch (AlexNet's five convolutional blocks, row-wise
+                pooling, random weights) on the normalised silhouette, seeds 0 to 4: CASIA-B
+                pretraining as group casia but SCRATCH_CASIA_E epochs with checkpoints 2, 5
+                and SCRATCH_CASIA_E (the network scratch-casia-only); and the main runs (scratch)
+    scratchft 5 the main runs of that CNN, each starting from the CASIA-B network from scratch
+                of its seed after SCRATCH_CASIA_E epochs (the network scratch-casia)
 Every trained run but the CASIA-B pretraining (CASIA_E epochs, checkpoints 1 to CASIA_E, its
-network casia-only scored at CASIA_E) trains 20 epochs and keeps weights and embeddings after
-5, 10, 15 and 20;
+network casia-only scored at CASIA_E; from scratch SCRATCH_CASIA_E epochs, scratch-casia-only
+scored at SCRATCH_CASIA_E) trains 20 epochs and keeps weights and embeddings after 5, 10, 15
+and 20;
 a Siamese run stores its head with every embedding file. A run whose last file exists is
 skipped; nothing is overwritten.
 """
@@ -176,6 +184,9 @@ CASIA_VIEWS = ("000", "018", "036", "054", "126", "144", "162", "180")   # not t
 CASIA_PER_WALK = 8                 # eligible frames per walk and view, spread over the walk
 CASIA_E = 2                        # pretraining epochs (an epoch is frames // 32 steps)
 CUT = (0.55, 0.95)                 # half the CASIA-B frames keep only this share of the person's height
+SCRATCH_NETS = ("scratch", "scratch-casia", "scratch-casia-only")   # paper 2's CNN trained from scratch:
+                                   # on the 22; CASIA-B pretraining, then the 22; the pretraining alone
+SCRATCH_CASIA_E = 10               # its CASIA-B pretraining epochs (from scratch, so more than CASIA_E)
 PROTOCOLS = {                      # name: (gallery sequence, probe sequence)
     "same": (SEQ_STILL, SEQ_WALK),          # same session, primary
     "cross": (SEQ_A, SEQ_WALK),             # across sessions, primary
@@ -290,8 +301,10 @@ def eval_rows(man, keep, a):
 
 # ----------------------------------------------------------------------------- model and training
 
-def build(ch, size, n_classes, pretrained, net):
-    """Paper 2's ConvNeXt-Tiny (1-channel stem for depth, row-wise pooling), then Dropout 0.3
+def build(ch, size, n_classes, pretrained, net, scratch=False):
+    """Paper 2's ConvNeXt-Tiny (1-channel stem for depth, row-wise pooling), or with scratch paper
+    2's CNN trained from scratch (AlexNet's five convolutional blocks with batch normalisation,
+    row-wise pooling, random weights), then Dropout 0.3
     and a bias-free layer to 256 features: the branch. Batch normalisation and a bias-free
     classifier of the training people follow it. Returns (model, head, model of the pooled
     backbone features); the model's outputs are [branch features, batch-normalised features
@@ -305,9 +318,10 @@ def build(ch, size, n_classes, pretrained, net):
     optimum. Triplet, pairbce and contrastive: the batch normalisation is BNNeck (scale, no
     shift), and there is no head."""
     import tensorflow as tf
-    from hiride_train import build_convnext
+    from hiride_train import build_alexnet, build_convnext
     L = tf.keras.layers
-    base = build_convnext((size, size, ch), 2, pretrained=pretrained, head="stripe")
+    base = (build_alexnet((size, size, ch), 2, head="stripe") if scratch
+            else build_convnext((size, size, ch), 2, pretrained=pretrained, head="stripe"))
     pooled = [l for l in base.layers if isinstance(l, L.Dropout)][0].input
     x = L.Dropout(0.3)(pooled)
     f = L.Dense(DIM, use_bias=False, name="emb")(x)
@@ -427,7 +441,7 @@ def run_tag(a):
     if not a.epochs:
         how = f"{a.init}-untrained"
     elif a.kind == "casia":
-        how = PRE_NETS[1]
+        how = PRE_NETS[1] if a.init == "imagenet" else SCRATCH_NETS[2]
     else:
         how = a.init if a.net == "triplet" else f"{a.init}-{a.net}"
     cond = a.condition + ("-rgbmask" if a.mask_source == "rgbseg" else "")
@@ -523,13 +537,17 @@ def casia_set(a, S):
 
 
 def start_from_casia(a, model, ch, size):
-    """Copy the CASIA-B network of this seed (its weights after CASIA_E epochs) into model, every
-    layer but the classifier, which stays new for the training people."""
-    path = os.path.join(a.out, f"w_main_depth_sil_scaled_{PRE_NETS[1]}_s{a.seed}_e{CASIA_E}.weights.h5")
+    """Copy the CASIA-B network of this seed into model, every layer but the classifier, which
+    stays new for the training people: with --init casia the ImageNet start after CASIA_E
+    epochs, with --init scratch-casia paper 2's CNN from scratch after SCRATCH_CASIA_E."""
+    scratch = a.init == "scratch-casia"
+    pre, e = (SCRATCH_NETS[2], SCRATCH_CASIA_E) if scratch else (PRE_NETS[1], CASIA_E)
+    path = os.path.join(a.out, f"w_main_depth_sil_scaled_{pre}_s{a.seed}_e{e}.weights.h5")
     if not os.path.exists(path):
-        sys.exit(f"error: {path} missing: run the CASIA-B pretraining of seed {a.seed} first (runs casia)")
+        sys.exit(f"error: {path} missing: run the CASIA-B pretraining of seed {a.seed} first "
+                 f"(runs {'scratch' if scratch else 'casia'})")
     n = len(np.unique(np.load(os.path.join(a.out, CASIA_FILE))["subject"]))
-    src = build(ch, size, n, pretrained=False, net=a.net)[0]
+    src = build(ch, size, n, pretrained=False, net=a.net, scratch=scratch)[0]
     src.load_weights(path)
     names = [d.name for d in model.layers]
     if len(src.layers) != len(model.layers) or names.count("cls") != 1:
@@ -565,7 +583,7 @@ def embed_cohort(a, tag):
     rows = np.concatenate([rows_of(man, keep, s, SEQ_A) for s in train22])
     X = load_images(shards, plates, man, rows, a, dtype=np.float16)
     size, ch = X.shape[1], X.shape[3]
-    model, _, _ = build(ch, size, len(train22), pretrained=False, net=a.net)
+    model, _, _ = build(ch, size, len(train22), pretrained=False, net=a.net, scratch=a.init.startswith("scratch"))
     model.load_weights(weights)
     fns = {"cohort": match_features(model), "cohortf": lambda x: model(x, training=False)[0]}
     for k in todo:
@@ -611,8 +629,9 @@ def train(a):
         who = sorted(tp)
     labels = {s: i for i, s in enumerate(who)}
     ch = 3 if a.modality == "rgb" else 1
-    model, head, backbone = build(ch, size, len(labels), pretrained=(a.init == "imagenet"), net=a.net)
-    if a.init == "casia":
+    model, head, backbone = build(ch, size, len(labels), pretrained=(a.init == "imagenet"), net=a.net,
+                                  scratch=a.init.startswith("scratch"))
+    if a.init in ("casia", "scratch-casia"):
         start_from_casia(a, model, ch, size)
 
     if not a.epochs:                             # no training: pooled backbone features
@@ -850,15 +869,28 @@ def setting(a):
 
 def nets(a):
     """The trained networks scored, by their name in file names: triplet at --E, the CASIA-B
-    networks (triplet after CASIA-B pretraining at --E, the pretraining alone at CASIA_E) where
-    they exist, and the other networks at --E-siamese when it is given."""
-    return [NET, *PRE_NETS] + ([f"{NET}-{n}" for n in OTHER_NETS] if a.E_siamese is not None else [])
+    networks (triplet after CASIA-B pretraining at --E, the pretraining alone at CASIA_E), paper
+    2's CNN from scratch (on the 22 and after CASIA-B pretraining at --E, the pretraining alone
+    at SCRATCH_CASIA_E) where they exist, and the other networks at --E-siamese when it is given."""
+    return [NET, *PRE_NETS, *SCRATCH_NETS] + ([f"{NET}-{n}" for n in OTHER_NETS] if a.E_siamese is not None else [])
 
 
 def epoch_of(a, how):
     """The checkpoint scored for a trained network (None for one of the others without
     --E-siamese)."""
-    return {NET: a.E, PRE_NETS[0]: a.E, PRE_NETS[1]: CASIA_E}.get(how, a.E_siamese)
+    return {NET: a.E, PRE_NETS[0]: a.E, PRE_NETS[1]: CASIA_E, SCRATCH_NETS[0]: a.E, SCRATCH_NETS[1]: a.E,
+            SCRATCH_NETS[2]: SCRATCH_CASIA_E}.get(how, a.E_siamese)
+
+
+def against_of(how, a):
+    """[(label, network)] a scored network is compared with: triplet for every network but triplet,
+    and also paper 2's CNN from scratch on the 22 for the scratch networks with CASIA-B."""
+    if how not in nets(a)[1:]:
+        return []
+    out = [(f"{pair_name(how)} minus triplet", NET)]
+    if how in SCRATCH_NETS[1:]:
+        out.append((f"{how} minus {SCRATCH_NETS[0]}", SCRATCH_NETS[0]))
+    return out
 
 
 def pair_name(how):
@@ -983,13 +1015,14 @@ def cmd_table(a):
               f"  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
     against = []
     for (mod, cond, how, name), c in sorted(per.items()):
-        if how not in nets(a)[1:] or (mod, cond, NET, name) not in per:
-            continue
-        diff, lo, hi, each, seeds = paired(c, per[(mod, cond, NET, name)])
-        against.append(dict(network=how, modality=mod, input=cond, protocol=name, seeds=seeds, diff=diff, lo=lo,
-                            hi=hi, per_seed=each))
-        print(f"{pair_name(how)} minus triplet, {mod}, {cond}, {name}: {100 * diff:+.1f} [{100 * lo:+.1f}, "
-              f"{100 * hi:+.1f}]  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
+        for what, ref in against_of(how, a):
+            if (mod, cond, ref, name) not in per:
+                continue
+            diff, lo, hi, each, seeds = paired(c, per[(mod, cond, ref, name)])
+            against.append(dict(network=how, against=ref, modality=mod, input=cond, protocol=name, seeds=seeds,
+                                diff=diff, lo=lo, hi=hi, per_seed=each))
+            print(f"{what}, {mod}, {cond}, {name}: {100 * diff:+.1f} [{100 * lo:+.1f}, "
+                  f"{100 * hi:+.1f}]  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
     write_result(a.out, f"table_{tag_E(a)}_{setting(a)}{'_only' if a.measure_only else ''}",
                  dict(E=a.E, E_siamese=a.E_siamese, setting=setting(a), measure_only=a.measure_only, rows=rows,
                       colour_minus_depth=contrasts, pair_minus_triplet=against))
@@ -1374,8 +1407,7 @@ def cmd_pairs(a):
         against = []
         if mod == "rgb":
             against.append(("colour minus depth", ("depth", cond, how, name)))
-        if how in nets(a)[1:]:
-            against.append((f"{pair_name(how)} minus triplet", (mod, cond, NET, name)))
+        against += [(what, (mod, cond, ref, name)) for what, ref in against_of(how, a)]
         if a.folds:                   # the training data against each other, same network and pairs
             arm = cond.rsplit(" ", 1)[1]
             for x, y in (("two", "one"), ("two22", "two"), ("two22", "one")):
@@ -1580,11 +1612,17 @@ def run_lines(group, net):
              for m in MODALITIES for k in range(4) for s in range(5)]
     elif group == "casia":       # CASIA-B pretraining (after paper3.py casia); ImageNet alone on the silhouettes
         ck = ",".join(str(e) for e in range(1, CASIA_E + 1))
-        L = [f"--kind casia --modality depth --condition sil_scaled --seed {s} --epochs {CASIA_E} --ckpts {ck}"
-             for s in range(5)]
+        L = [f"--kind casia --modality depth --condition sil_scaled --seed {s} --init imagenet --epochs {CASIA_E} "
+             f"--ckpts {ck}" for s in range(5)]
         L += ["--kind main --modality depth --condition sil_scaled --seed 0 --epochs 0"]
     elif group == "casiaft":     # the 22 as the main runs, starting from the CASIA-B network of the same seed
         L = [f"--kind main --modality depth --condition sil_scaled --seed {s} --init casia" for s in range(5)]
+    elif group == "scratch":     # paper 2's CNN from scratch: CASIA-B pretraining; and on the 22 alone
+        L = [f"--kind casia --modality depth --condition sil_scaled --seed {s} --init scratch "
+             f"--epochs {SCRATCH_CASIA_E} --ckpts 2,5,{SCRATCH_CASIA_E}" for s in range(5)]
+        L += [f"--kind main --modality depth --condition sil_scaled --seed {s} --init scratch" for s in range(5)]
+    elif group == "scratchft":   # the 22, starting from the CASIA-B network from scratch of the same seed
+        L = [f"--kind main --modality depth --condition sil_scaled --seed {s} --init scratch-casia" for s in range(5)]
     else:
         L = [f"--kind pilot --fold {k} --modality {m} --condition scale_removed --seed 0"
              for m in MODALITIES for k in range(3)]
@@ -1592,7 +1630,7 @@ def run_lines(group, net):
               for m in MODALITIES for c in INPUTS for s in range(5)]
         L += [f"--kind main --modality {m} --condition {c} --seed 0 --epochs 0"
               for m in MODALITIES for c in INPUTS]
-    if group in ("casia", "casiaft") and net != "triplet":
+    if group in ("casia", "casiaft", "scratch", "scratchft") and net != "triplet":
         return []                # the CASIA-B runs are triplet runs
     return [f"{l} --net {net}" for l in L if net == "triplet" or "--epochs 0" not in l]
 
@@ -1603,7 +1641,7 @@ def main(argv=None):
     r = sub.add_parser("runs", help="print a run list")
     r.add_argument("group", nargs="?", default="all",
                    choices=("all", "inputs", "folds", "folds43", "rgbmask", "cohort", "cohortdepth", "depth",
-                            "casia", "casiaft"))
+                            "casia", "casiaft", "scratch", "scratchft"))
     r.add_argument("--net", choices=("triplet",) + OTHER_NETS, required=True)
     t = sub.add_parser("train", help="one run")
     t.add_argument("--prep", required=True)
@@ -1618,8 +1656,9 @@ def main(argv=None):
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--epochs", type=int, default=20)
     t.add_argument("--ckpts", type=lambda s: tuple(int(x) for x in s.split(",")), default=CKPTS)
-    t.add_argument("--init", choices=("imagenet", "random", "casia"), default="imagenet",
-                   help="casia: start from the CASIA-B network of the same seed")
+    t.add_argument("--init", choices=("imagenet", "random", "casia", "scratch", "scratch-casia"), default="imagenet",
+                   help="casia: start from the CASIA-B network of the same seed; scratch: paper 2's CNN "
+                        "trained from scratch; scratch-casia: start from its CASIA-B network of the same seed")
     t.add_argument("--cohort", action="store_true",
                    help="instead of training: embed the 22 training people with this run's saved network")
     t.add_argument("--cohort-e", type=int, default=5, help="the checkpoint the cohort is embedded with")
@@ -1672,11 +1711,16 @@ def main(argv=None):
             sys.exit("error: --mask-source rgbseg is for colour inputs that use the person mask")
         if a.net != "triplet" and not a.epochs:
             sys.exit("error: an untrained network has no loss of its own; the untrained runs use --net triplet")
-        if "casia" in (a.kind, a.init) and (a.modality, a.condition, a.net, a.mask_source) != (
+        from_casia = a.init in ("casia", "scratch-casia")
+        if (a.kind == "casia" or from_casia) and (a.modality, a.condition, a.net, a.mask_source) != (
                 "depth", "sil_scaled", "triplet", "user"):
             sys.exit("error: the CASIA-B runs are --modality depth --condition sil_scaled --net triplet")
-        if (a.init == "casia" and a.kind != "main") or ("casia" in (a.kind, a.init) and not a.epochs):
-            sys.exit("error: CASIA-B pretraining is --kind casia and trains; --init casia is for trained --kind main runs")
+        if (from_casia and a.kind != "main") or ((a.kind == "casia" or from_casia) and not a.epochs):
+            sys.exit("error: CASIA-B pretraining is --kind casia and trains; --init casia and scratch-casia are "
+                     "for trained --kind main runs")
+        if a.kind == "casia" and a.init not in ("imagenet", "scratch"):
+            sys.exit("error: CASIA-B pretraining starts from ImageNet (--init imagenet) or from scratch "
+                     "(--init scratch)")
         train(a)
     else:
         {"pilot": cmd_pilot, "table": cmd_table, "folds": cmd_folds, "reject": cmd_reject,

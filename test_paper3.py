@@ -72,14 +72,19 @@ def make_prep(d):
     json.dump({"shards_ok": True}, open(os.path.join(d, "prep_meta.json"), "w"))
 
 
-def tiny_backbone(input_shape, n_classes, pretrained=True, head="gap"):
+def tiny_backbone(input_shape, n_classes, pretrained=True, head="gap", filters=8):
     """Stand-in for paper 2's ConvNeXt-Tiny with the same tail (pooled -> Dropout -> Dense)."""
     import tensorflow as tf
     L = tf.keras.layers
     inp = L.Input(shape=input_shape)
-    x = L.GlobalAveragePooling2D()(L.Conv2D(8, 3, strides=2, activation="relu")(inp))
+    x = L.GlobalAveragePooling2D()(L.Conv2D(filters, 3, strides=2, activation="relu")(inp))
     out = L.Dense(n_classes, activation="softmax")(L.Dropout(0.3)(x))
     return tf.keras.Model(inp, out)
+
+
+def tiny_alexnet(input_shape, n_classes, head="gap"):
+    """Stand-in for paper 2's CNN trained from scratch: 4 filters, so its runs are told apart."""
+    return tiny_backbone(input_shape, n_classes, head=head, filters=4)
 
 
 def train(prep, out, line, net="triplet"):
@@ -91,6 +96,7 @@ def main():
     import tensorflow as tf
     import hiride_train
     hiride_train.build_convnext = tiny_backbone
+    real_alexnet, hiride_train.build_alexnet = hiride_train.build_alexnet, tiny_alexnet
     paper3.CKPTS = (1, 2)
     paper3.NET = "random"
     paper3.WINDOW = 4
@@ -663,7 +669,7 @@ def main():
         src = paper3.build(1, S, 3, pretrained=False, net="triplet")[0]
         src.load_weights(os.path.join(out, "w_main_depth_sil_scaled_casia-only_s0_e2.weights.h5"))
         dst = paper3.build(1, S, 22, pretrained=False, net="triplet")[0]
-        paper3.start_from_casia(argparse.Namespace(out=out, seed=0, net="triplet"), dst, 1, S)
+        paper3.start_from_casia(argparse.Namespace(out=out, seed=0, net="triplet", init="casia"), dst, 1, S)
         check("start_from_casia: every layer but the classifier copied from the CASIA-B network; the classifier "
               "is the 22's",
               all(np.array_equal(x, y) for ls, ld in zip(src.layers, dst.layers) if ld.name != "cls"
@@ -671,31 +677,88 @@ def main():
               and tuple(dst.get_layer("cls").kernel.shape) == (paper3.DIM, 22)
               and tuple(src.get_layer("cls").kernel.shape) == (paper3.DIM, 3))
         train(prep, out, paper3.run_lines("casiaft", "triplet")[0])
+        sc = paper3.run_lines("scratch", "triplet")
+        for line in (sc[0], sc[5], paper3.run_lines("scratchft", "triplet")[0]):
+            train(prep, out, line)       # CASIA-B from scratch, the 22 from scratch, the 22 after CASIA-B
+        log_sc = json.load(open(sorted(glob.glob(
+            os.path.join(out, "run_main_depth_sil_scaled_scratch-casia-only_s0_*.json")))[-1]))
+        w_of = lambda n, e: os.path.join(out, f"w_main_depth_sil_scaled_{n}_s0_e{e}.weights.h5")
+        pre_sc = paper3.build(1, S, 3, pretrained=False, net="triplet", scratch=True)[0]
+        pre_sc.load_weights(w_of("scratch-casia-only", paper3.SCRATCH_CASIA_E))
+        ft_sc = paper3.build(1, S, 22, pretrained=False, net="triplet", scratch=True)[0]
+        paper3.start_from_casia(argparse.Namespace(out=out, seed=0, net="triplet", init="scratch-casia"), ft_sc, 1, S)
+        for n in ("scratch", "scratch-casia"):
+            paper3.build(1, S, 22, pretrained=False, net="triplet", scratch=True)[0].load_weights(w_of(n, 2))
+        conv1 = lambda m: [l for l in m.layers if isinstance(l, tf.keras.layers.Conv2D)][0].filters
+        check("paper 2's CNN from scratch: CASIA-B pretraining for SCRATCH_CASIA_E epochs with checkpoints 2, 5 "
+              "and SCRATCH_CASIA_E (scratch-casia-only), the 22 from scratch (scratch) and from that network "
+              "(scratch-casia), all built with build_alexnet; start_from_casia copies that network",
+              paper3.SCRATCH_CASIA_E == 10 and len(log_sc["epochs"]) == 10 and log_sc["steps_per_epoch"] == 3
+              and all(os.path.exists(os.path.join(out, f"emb_main_depth_sil_scaled_scratch-casia-only_s0_e{e}.npz"))
+                      for e in (2, 5, 10))
+              and all(os.path.exists(os.path.join(out, f"emb_main_depth_sil_scaled_{n}_s0_e2.npz"))
+                      for n in ("scratch", "scratch-casia"))
+              and conv1(pre_sc) == 4 and conv1(paper3.build(1, S, 3, pretrained=False, net="triplet")[0]) == 8
+              and all(np.array_equal(x, y) for ls, ld in zip(pre_sc.layers, ft_sc.layers) if ld.name != "cls"
+                      for x, y in zip(ls.get_weights(), ld.get_weights())))
+        hiride_train.build_alexnet = real_alexnet
+        m96, _, bb96 = paper3.build(1, 96, 3, pretrained=False, net="triplet", scratch=True)
+        hiride_train.build_alexnet = tiny_alexnet
+        out96 = m96(np.zeros((2, 96, 96, 1), np.float32), training=False)
+        check("paper 2's CNN from scratch in build: five convolutional blocks (96 11x11 with stride 4, 256 5x5, "
+              "384, 384 and 256 3x3), row-wise pooling (two rows of 256 at 96 pixels), then the branch",
+              [tuple(l.kernel.shape) for l in m96.layers if isinstance(l, tf.keras.layers.Conv2D)]
+              == [(11, 11, 1, 96), (5, 5, 96, 256), (3, 3, 256, 384), (3, 3, 384, 384), (3, 3, 384, 256)]
+              and tuple(bb96.output_shape) == (None, 512)
+              and [tuple(o.shape) for o in out96] == [(2, paper3.DIM), (2, paper3.DIM), (2, 3)])
         refused = []
         for line, why in (("--kind main --modality depth --condition sil_scaled --seed 3 --init casia", "missing"),
                           ("--kind casia --modality depth --condition scale_removed --seed 0", "CASIA-B runs"),
                           ("--kind pilot --modality depth --condition sil_scaled --seed 0 --init casia", "--init casia"),
-                          ("--kind casia --modality depth --condition sil_scaled --seed 0 --epochs 0", "trains")):
+                          ("--kind casia --modality depth --condition sil_scaled --seed 0 --epochs 0", "trains"),
+                          ("--kind main --modality depth --condition sil_scaled --seed 3 --init scratch-casia",
+                           "(runs scratch)"),
+                          ("--kind fold --modality depth --condition sil_scaled --seed 0 --init scratch-casia",
+                           "scratch-casia are"),
+                          ("--kind casia --modality depth --condition sil_scaled --seed 0 --init random", "starts from")):
             try:
                 train(prep, out, line)
                 refused.append(False)
             except SystemExit as x:
                 refused.append(why in str(x))
         check("fine-tuning from the CASIA-B network writes the casia network's files; refused without the "
-              "pretrained seed, for another input, outside the main runs, and untrained",
+              "pretrained seed (also from scratch), for another input, outside the main runs (also from "
+              "scratch), untrained, and CASIA-B pretraining from neither ImageNet nor scratch",
               os.path.exists(os.path.join(out, "emb_main_depth_sil_scaled_casia_s0_e2.npz")) and all(refused))
         paper3.main(["table", "--out", out, "--E", "2"])
         tc = [c for c in latest("table_E2_frame")["pair_minus_triplet"] if c["input"] == "sil_scaled"]
         paper3.main(["pairs", "--out", out, "--E", "2"])
         pc = [c for c in latest("pairs_E2")["contrasts"] if c["input"] == "sil_scaled"]
-        check("table and pairs: casia and casia-only minus triplet on the normalised silhouette, seed 0, every "
-              "protocol of each; run lists casia 6 and casiaft 5",
-              sorted((c["network"], c["protocol"]) for c in tc)
-              == sorted((n, p) for n in paper3.PRE_NETS for p in paper3.PROTOCOLS)
+        both = paper3.PRE_NETS + paper3.SCRATCH_NETS
+        cm = paper3.cells_main(argparse.Namespace(out=out, E=2, E_siamese=None))
+        emb_of = lambda n, e: os.path.join(out, f"emb_main_depth_sil_scaled_{n}_s0_e{e}.npz")
+        ft = paper3.run_lines("scratchft", "triplet")
+        check("table and pairs: the CASIA-B and scratch networks minus triplet, and scratch-casia and "
+              "scratch-casia-only also minus scratch, on the normalised silhouette, seed 0, every protocol of "
+              "each; scratch-casia-only scored at SCRATCH_CASIA_E, the others at E; run lists casia 6 (ImageNet "
+              "start named), casiaft 5, scratch 10 (task i of scratchft needs task i of scratch), scratchft 5, "
+              "none for the other networks",
+              sorted((c["network"], c["against"], c["protocol"]) for c in tc)
+              == sorted([(n, paper3.NET, p) for n in both for p in paper3.PROTOCOLS]
+                        + [(n, "scratch", p) for n in paper3.SCRATCH_NETS[1:] for p in paper3.PROTOCOLS])
               and all(c["seeds"] == [0] for c in tc)
               and sorted((c["contrast"], c["protocol"]) for c in pc)
-              == sorted((f"{n} minus triplet", p) for n in paper3.PRE_NETS for p in ("same", "cross"))
-              and len(pre) == 6 and len(paper3.run_lines("casiaft", "triplet")) == 5)
+              == sorted([(f"{n} minus triplet", p) for n in both for p in ("same", "cross")]
+                        + [(f"{n} minus scratch", p) for n in paper3.SCRATCH_NETS[1:] for p in ("same", "cross")])
+              and len(pre) == 6 and all("--init imagenet" in l for l in pre[:5])
+              and len(paper3.run_lines("casiaft", "triplet")) == 5 and len(sc) == 10 and len(ft) == 5
+              and all(sc[s].startswith("--kind casia ") and f"--seed {s} " in sc[s]
+                      and sc[5 + s].startswith("--kind main ") and f"--seed {s} " in sc[5 + s]
+                      and f"--seed {s} " in ft[s] for s in range(5))
+              and cm[("depth", "sil_scaled", "scratch-casia-only")] == {0: emb_of("scratch-casia-only", 10)}
+              and cm[("depth", "sil_scaled", "scratch")] == {0: emb_of("scratch", 2)}
+              and cm[("depth", "sil_scaled", "scratch-casia")] == {0: emb_of("scratch-casia", 2)}
+              and paper3.run_lines("scratch", "siamese") == paper3.run_lines("scratchft", "pairbce") == [])
     print("ALL CHECKS HELD" if not FAILS else f"{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)
 
