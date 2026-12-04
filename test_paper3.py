@@ -395,6 +395,64 @@ def main():
         check("adding the measurements raises the trained depth network across sessions",
               {(r["modality"], r["input"], r["network"], r["protocol"]): r["rank1"] for r in m["rows"]}[k]
               > {(r["modality"], r["input"], r["network"], r["protocol"]): r["rank1"] for r in t["rows"]}[k])
+        ex = paper3.Extra(prep, True)
+        o_net = argparse.Namespace(unit="frame", full_body=False, measure=False, measure_only=False, measure_on="all")
+        o_fb = argparse.Namespace(unit="frame", full_body=False, measure=True, measure_only=False, measure_on="full-body")
+        Sn, _, _, prow = paper3.unit_scores(e, "Training", "Testing/Walking", o_net, ex)
+        Sg = paper3.unit_scores(e, "Training", "Testing/Walking", o_fb, ex)[0]
+        fbp = ex.full_body[prow]
+        check("measurements on full-body frames: every probe frame kept (336); a clipped frame keeps the network's "
+              "standardised score alone, a full-body frame gets the measurements added; with the measurements "
+              "loaded but not asked for, the network's raw cosine",
+              len(Sg) == 336 and (~fbp).sum() == 112 and np.allclose(Sg[~fbp], paper3.standardise(Sn[~fbp]))
+              and not np.allclose(Sg[fbp], paper3.standardise(Sn[fbp]))
+              and np.allclose(Sn, paper3.scores(e["feats"][e["seq"] == "Training"], e["subject"][e["seq"] == "Training"],
+                                                e["feats"][e["seq"] == "Testing/Walking"])[1]))
+        g_w, p_s = e["seq"] == "Testing/Walking", e["seq"] == "Testing/Still"
+        gm = g_w & ex.full_body[e["rows"]]
+        want = paper3.standardise(paper3.measure_scores(ex.M, e["rows"][gm], e["subject"][gm], e["rows"][p_s],
+                                                        np.array(sorted(set(e["subject"][g_w].tolist())))))
+        Sr = paper3.unit_scores(e, "Testing/Walking", "Testing/Still", o_fb, ex)[0]
+        Srn = paper3.unit_scores(e, "Testing/Walking", "Testing/Still", o_net, ex)[0]
+        check("measurements on full-body frames: the gallery's measurement prototypes leave out its clipped frames "
+              "(Walking as gallery, 4 clipped per person)",
+              gm.sum() == g_w.sum() - 112 and np.allclose(Sr - paper3.standardise(Srn), want))
+        ppl, Rp = paper3.person_rates([(np.array([1.0, 1, 1, 0]), np.array(["a", "a", "a", "b"]))])
+        check("per person: a named 3 of 3 times and b 0 of 1 gives 1 and 0, so 0.5 (0.75 per unit)",
+              list(ppl) == ["a", "b"] and np.allclose(Rp, [[1, 0]])
+              and paper3.people_seeds_interval(Rp)[0] == 0.5)
+        v2, lo2, hi2 = paper3.people_seeds_interval(np.array([[1.0, 1], [0.0, 0]]))
+        two = np.array(["a", "b"])
+        check("the people-and-seeds interval resamples seeds: one seed always right and one always wrong gives "
+              "0.5 [0, 1], where resampling people alone gives [0.5, 0.5]",
+              (v2, lo2, hi2) == (0.5, 0.0, 1.0) and paper3.interval([(np.ones(2), two), (np.zeros(2), two)]) == (0.5, 0.5))
+        nb, paper3.N_BOOT = paper3.N_BOOT, 300
+        paper3.main(["grid", "--out", out, "--E", "2", "--prep", prep])
+        paper3.N_BOOT = nb
+        gr = latest("grid_E2")["rows"]
+
+        def cell(probes, meas, unit, key=k):
+            hit = [r for r in gr if (r["modality"], r["input"], r["network"], r["protocol"]) == key
+                   and (r["probes"], r["measurements"], r["unit"]) == (probes, meas, unit)]
+            return hit[0] if len(hit) == 1 else None
+
+        rank1 = {key: {(r["modality"], r["input"], r["network"], r["protocol"]): r["rank1"] for r in tb["rows"]}[k]
+                 for key, tb in (("net", t), ("measure", m), ("fullbody", latest("table_E2_frame_fullbody")),
+                                 ("window", w))}
+        c0, cfb = cell("all", "none", "frame"), cell("all", "full-body frames", "frame")
+        check("grid: 11 cells x 2 protocols x 24 settings; the network on single frames of all probes minus itself "
+              "is exactly 0 [0, 0]; every rate and interval within [0, 1] and ordered",
+              len(gr) == 11 * 2 * 24 and c0 is not None and (c0["minus_frame"], c0["minus_frame_lo"],
+                                                             c0["minus_frame_hi"]) == (0.0, 0.0, 0.0)
+              and all(0 <= r["lo"] <= r["hi"] <= 1 and r["minus_frame_lo"] <= r["minus_frame_hi"] for r in gr))
+        check("grid per unit matches table: network, network + measurements on every frame, full-body probes, "
+              "windows; measurements on full-body frames keep all 336 probe frames of all 28 people",
+              cell("all", "none", "frame")["unit_rank1"] == rank1["net"]
+              and abs(cell("all", "every frame", "frame")["unit_rank1"] - rank1["measure"]) < 1e-12
+              and abs(cell("full-body", "none", "frame")["unit_rank1"] - rank1["fullbody"]) < 1e-12
+              and abs(cell("all", "none", "window")["unit_rank1"] - rank1["window"]) < 1e-12
+              and cell("full-body", "none", "frame")["n_units"] == 224
+              and (cfb["n_units"], cfb["n_people"]) == (336, 28))
         paper3.main(["folds", "--out", out, "--E", "2"])
         f = latest("folds_E2_frame")
         check("folds: both arms pooled over 4 folds and two minus one reported",

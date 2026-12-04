@@ -97,6 +97,15 @@ scored at S and compared with the triplet network. table, folds and reject also 
                                 Euclidean distance, median prototype): each matcher's scores
                                 are standardised over the 28 candidates per probe and added,
                                 so no weight is chosen
+    --measure-on full-body      the measurements only from frames with the whole body in view
+                                (gallery prototypes and probe frames); a probe frame cut by the
+                                image edge keeps the network's score alone
+    python paper3.py grid --out <folder> --prep $SCRATCH/hiride2/prep --E <E>
+                                every combination of those options (probes all or full-body x
+                                measurements none, every frame, full-body frames or alone x
+                                frame, window, recording), same and cross, per person with
+                                people and seeds resampled, each minus the network on single
+                                frames; explored on the test people, so reported whole
 
 Runs (python paper3.py runs <group> --net triplet | siamese | pairbce | contrastive | identity |
 pairbce-f; the lists of the other networks leave out the untrained runs, which have no loss of
@@ -818,9 +827,14 @@ def unit_scores(e, gseq, pseq, a, ex, enrolled=None):
         p &= ex.full_body[e["rows"]]
     hd = head_of(e)
     cands, S = scores(e["feats"][g], e["subject"][g], e["feats"][p], hd)
-    if ex is not None and ex.M is not None:
-        S2 = measure_scores(ex.M, e["rows"][g], e["subject"][g], e["rows"][p], cands)
-        S = standardise(S2) if a.measure_only else standardise(S) + standardise(S2)
+    if ex is not None and ex.M is not None and (a.measure or a.measure_only):
+        gm, pm = g, None
+        if a.measure_on == "full-body":  # measurements only from frames with the whole body in view
+            gm, pm = g & ex.full_body[e["rows"]], ex.full_body[e["rows"][p]]
+        S2 = standardise(measure_scores(ex.M, e["rows"][gm], e["subject"][gm], e["rows"][p], cands))
+        if pm is not None:
+            S2[~pm] = 0.0                # a probe frame cut by the image edge: no information
+        S = S2 if a.measure_only else standardise(S) + S2
     rule = getattr(a, "rule", "best")
     C = scores(e["cohort_feats"], e["cohort_subject"], e["feats"][p], hd)[1] if rule == "tnorm" else None
     psub, prow, pfr = e["subject"][p], e["rows"][p], e["frame"][p]
@@ -864,7 +878,8 @@ def best_constant(subj):
 
 
 def setting(a):
-    return f"{a.unit}{'_fullbody' if a.full_body else ''}{'_measure' if a.measure else ''}"
+    on = "_on-fullbody" if (a.measure or a.measure_only) and a.measure_on == "full-body" else ""
+    return f"{a.unit}{'_fullbody' if a.full_body else ''}{'_measure' if a.measure else ''}{on}"
 
 
 def nets(a):
@@ -1026,6 +1041,87 @@ def cmd_table(a):
     write_result(a.out, f"table_{tag_E(a)}_{setting(a)}{'_only' if a.measure_only else ''}",
                  dict(E=a.E, E_siamese=a.E_siamese, setting=setting(a), measure_only=a.measure_only, rows=rows,
                       colour_minus_depth=contrasts, pair_minus_triplet=against))
+
+
+def person_rates(parts):
+    """(people, seeds x people: each person's share of correctly named units in each seed, NaN
+    where a person has no unit) from one (correct, subjects) pair per seed."""
+    people = np.unique(np.concatenate([np.asarray(s, dtype=str) for _, s in parts]))
+    R = np.full((len(parts), len(people)), np.nan)
+    for i, (v, s) in enumerate(parts):
+        idx = np.searchsorted(people, np.asarray(s, dtype=str))
+        n = np.bincount(idx, minlength=len(people))
+        R[i, n > 0] = np.bincount(idx, weights=v, minlength=len(people))[n > 0] / n[n > 0]
+    return people, R
+
+
+def people_seeds_interval(R, seed=0):
+    """(mean over people then over seeds of R, 95% interval) where every bootstrap replicate
+    draws the people and the seeds with replacement, so the interval holds both the spread of
+    the people and the spread of the training runs."""
+    import warnings
+    rng = np.random.default_rng(seed)
+    n, k = R.shape
+    ps, pp = rng.integers(0, n, (N_BOOT, n)), rng.integers(0, k, (N_BOOT, k))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        stat = np.nanmean(np.nanmean(R[ps[:, :, None], pp[:, None, :]], 2), 1)
+        value = float(np.nanmean(np.nanmean(R, 1)))
+    lo, hi = np.nanpercentile(stat, [2.5, 97.5])
+    return value, float(lo), float(hi)
+
+
+GRID_MEASURE = ("none", "every frame", "full-body frames", "alone")
+
+
+def cmd_grid(a):
+    """Every scoring option on the same networks: probes (all, or full-body frames only) x body
+    measurements (none; added on every frame; added only where the whole body is in view, in the
+    gallery and in the probes, the network still scoring every frame; alone) x unit (frame,
+    window, recording), for each main cell in --out, same and cross sessions. These options were
+    explored on the test people, so the grid is reported whole and no setting is chosen from it.
+    Reported per person (each person's share of correctly named units, people weighted equally)
+    with a 95% interval from resampling people and seeds, and each setting minus the network on
+    single frames of all probes, paired on people and seeds."""
+    if not a.prep:
+        sys.exit("error: grid needs --prep")
+    ex, cells, rows = Extra(a.prep, True), cells_main(a), []
+    for (mod, cond, how), files in sorted(cells.items()):
+        embs = {s: load_emb(files[s]) for s in sorted(files)}
+        for name in ("same", "cross"):
+            gseq, pseq = PROTOCOLS[name]
+            base = None
+            for full_body in (False, True):
+                for meas in GRID_MEASURE:
+                    for unit in ("frame", "window", "recording"):
+                        o = argparse.Namespace(unit=unit, full_body=full_body, measure=meas in GRID_MEASURE[1:3],
+                                               measure_only=meas == "alone",
+                                               measure_on="full-body" if meas == GRID_MEASURE[2] else "all")
+                        parts = []
+                        for s in sorted(files):
+                            r, subj, _ = match(embs[s], gseq, pseq, o, ex)
+                            parts.append(((r == 1).astype(float), subj))
+                        people, R = person_rates(parts)
+                        base = base or (people, R)            # the first setting: frame, all probes, network
+                        both = np.intersect1d(people, base[0])
+                        D = R[:, np.searchsorted(people, both)] - base[1][:, np.searchsorted(base[0], both)]
+                        v, lo, hi = people_seeds_interval(R)
+                        d, dlo, dhi = people_seeds_interval(D)
+                        rows.append(dict(modality=mod, input=cond, network=how, protocol=name, seeds=sorted(files),
+                                         probes="full-body" if full_body else "all", measurements=meas, unit=unit,
+                                         n_units=int(len(parts[0][1])), n_people=int(np.isfinite(R).any(0).sum()),
+                                         unit_rank1=float(np.mean([p[0].mean() for p in parts])),
+                                         person_rank1=v, lo=lo, hi=hi, minus_frame=d, minus_frame_lo=dlo,
+                                         minus_frame_hi=dhi))
+    print("per-person rank-1 (people weighted equally) [95% interval, people and seeds resampled]; "
+          "minus: the same minus the network on single frames of all probes, paired")
+    for r in rows:
+        print(f"{r['modality']:5s} {r['input']:14s} {r['network']:10s} {r['protocol']:5s} probes {r['probes']:9s} "
+              f"measurements {r['measurements']:16s} {r['unit']:9s} {r['n_units']:5d} units {r['n_people']:2d} people  "
+              f"{100 * r['person_rank1']:5.1f} [{100 * r['lo']:5.1f}, {100 * r['hi']:5.1f}]  "
+              f"(per unit {100 * r['unit_rank1']:5.1f})  minus {100 * r['minus_frame']:+5.1f} "
+              f"[{100 * r['minus_frame_lo']:+5.1f}, {100 * r['minus_frame_hi']:+5.1f}]")
+    write_result(a.out, f"grid_{tag_E(a)}", dict(E=a.E, E_siamese=a.E_siamese, n_boot=N_BOOT, rows=rows))
 
 
 FOLD_ARMS = ("one", "two", "two22")
@@ -1671,6 +1767,12 @@ def main(argv=None):
     p.add_argument("--zip", required=True, help="GaitDatasetB-silh.zip")
     p.add_argument("--out", required=True)
     p.add_argument("--size", type=int, default=256, help="the image size of the prep")
+    p = sub.add_parser("grid", help="every scoring option on the same networks, per person")
+    p.add_argument("--out", required=True)
+    p.add_argument("--prep", required=True, help="the full-body flags and the body measurements")
+    p.add_argument("--E", type=int, required=True, choices=CKPTS, help="checkpoint of the triplet networks")
+    p.add_argument("--E-siamese", type=int, choices=CKPTS,
+                   help="checkpoint of the other networks; without it they are not scored")
     p = sub.add_parser("view", help="does matching the view help")
     p.add_argument("--out", required=True)
     p.add_argument("--prep", required=True, help="the depth and mask shards the views come from")
@@ -1690,6 +1792,9 @@ def main(argv=None):
         p.add_argument("--full-body", action="store_true")
         p.add_argument("--measure", action="store_true", help="add the body measurements to every network")
         p.add_argument("--measure-only", action="store_true", help="score the body measurements alone")
+        p.add_argument("--measure-on", choices=("all", "full-body"), default="all",
+                       help="full-body: the measurements only from frames with the whole body in view (gallery "
+                            "and probes); the other probe frames keep the network's score alone")
         if name == "folds":
             p.add_argument("--gallery7", action="store_true", help="only the fold's 7 test people in the gallery")
         if name == "reject":
@@ -1724,7 +1829,7 @@ def main(argv=None):
         train(a)
     else:
         {"pilot": cmd_pilot, "table": cmd_table, "folds": cmd_folds, "reject": cmd_reject,
-         "pairs": cmd_pairs, "view": cmd_view, "casia": cmd_casia}[a.cmd](a)
+         "pairs": cmd_pairs, "view": cmd_view, "casia": cmd_casia, "grid": cmd_grid}[a.cmd](a)
 
 
 if __name__ == "__main__":
