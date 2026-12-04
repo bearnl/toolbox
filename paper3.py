@@ -79,6 +79,7 @@ On Nibi, from ~/projects/def-czarnuch/chenzz/toolbox:
     python paper3.py reject --out $SCRATCH/paper3/runs --E <E> --E-siamese <S> # open-set identification
     python paper3.py pairs --out $SCRATCH/paper3/runs --E <E> --E-siamese <S>  # random pairs
     python paper3.py pairs --out $SCRATCH/paper3/runs --E <E> --folds          # ... fold networks
+    python paper3.py winpairs --out <folder> --E <E> --prep $SCRATCH/hiride2/prep  # window against window
     python paper3.py view --out $SCRATCH/paper3/runs --prep <prep> --E <E>     # view-matched prototypes
 CASIA-B pretraining (depth, normalised silhouette): first, once, on the login node,
     python paper3.py casia --zip ~/nearline/def-czarnuch/chenzz/rawdata/casia_b/GaitDatasetB-silh.zip \
@@ -843,6 +844,7 @@ class Extra:
             self.fold_of = {s: f for f, held in enumerate(test_folds(test28)) for s in held}
             self.W = two_day_weights(self.M, keep & self.full_body, man["subject"], man["seq"],
                                      man["session"], test_folds(test28))
+            self.drift_rows = (keep & self.full_body, man["subject"], man["seq"], man["session"])
             # --measure-on clip: the twelve where the whole body is in view, the crown-anchored
             # bands where the crown is in view, each scaled by the 22's within-person SD
             names = [str(n) for n in np.load(os.path.join(prep, "metric_features.npz"))["names"]]
@@ -866,16 +868,21 @@ def two_day_weights(M, ok, subj, seq, session, folds):
     is one over its square root, so the distance becomes a Mahalanobis distance with this diagonal
     variance and a column that changes between days counts less. The fold's own people, whose
     probes these weights score, are never used."""
+    all28 = {x for g in folds for x in g}
+    return {f: drift_weights(M, ok, subj, seq, session, sorted(all28 - set(held))) for f, held in enumerate(folds)}
+
+
+def drift_weights(M, ok, subj, seq, session, learn):
+    """Column weights from the people learn only (two_day_weights' rule): one over the root of the
+    mean, over those people with equal weight, of the mean squared difference between a person's
+    second-session frames and the median of the same person's first-session frames."""
     fin = ok & np.isfinite(M).all(1)
-    out = {}
-    for f, held in enumerate(folds):
-        v = []
-        for s in sorted({x for g in folds for x in g} - set(held)):
-            A, B = M[fin & (subj == s) & (seq == SEQ_A)], M[fin & (subj == s) & (session == "B")]
-            if len(A) and len(B):
-                v.append(((B - np.median(A, 0)) ** 2).mean(0))
-        out[f] = 1 / np.sqrt(np.maximum(np.mean(v, 0), 1e-12))
-    return out
+    v = []
+    for s in learn:
+        A, B = M[fin & (subj == s) & (seq == SEQ_A)], M[fin & (subj == s) & (session == "B")]
+        if len(A) and len(B):
+            v.append(((B - np.median(A, 0)) ** 2).mean(0))
+    return 1 / np.sqrt(np.maximum(np.mean(v, 0), 1e-12))
 
 
 def net_two_day_weights(F, subj, seq, Bok, folds):
@@ -1870,7 +1877,7 @@ def cmd_reject(a):
                       rows=rows, contrasts=contrasts, auroc_contrasts=auroc_contrasts))
 
 
-def boot_auroc(per_seed, k):
+def boot_auroc(per_seed, k, n_boot=N_OPEN_BOOT):
     """Replicates of the seed-averaged AUROC: k people drawn with replacement (default_rng(0): the
     same draws for every cell and scoring, whatever its number of seeds) and the seeds drawn with
     replacement (default_rng(1)). per_seed[s]: one (positives, their people, negatives, their
@@ -1880,10 +1887,10 @@ def boot_auroc(per_seed, k):
     w = lambda c, i: c[i] if i.ndim == 1 else c[i[:, 0]] * c[i[:, 1]]
     per_seed = [[(p, ip, q[o], iq[o]) for p, ip, q, iq in nw for o in [np.argsort(q, kind="stable")]]
                 for nw in per_seed]
-    rp, rs, n, reps = np.random.default_rng(0), np.random.default_rng(1), len(per_seed), np.empty(N_OPEN_BOOT)
+    rp, rs, n, reps = np.random.default_rng(0), np.random.default_rng(1), len(per_seed), np.empty(n_boot)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        for b in range(N_OPEN_BOOT):
+        for b in range(n_boot):
             c = np.bincount(rp.integers(0, k, k), minlength=k).astype(np.float64)
             reps[b] = np.nanmean([np.nanmean([weighted_auroc(p, w(c, ip), q, w(c, iq))
                                               if w(c, ip).sum() > 0 and w(c, iq).sum() > 0 else np.nan
@@ -2013,6 +2020,183 @@ def cmd_pairs(a):
                   f"[{diffs[-1]['lo']:+.3f}, {diffs[-1]['hi']:+.3f}]")
     write_result(a.out, f"pairs_{tag_E(a)}{'_folds' if a.folds else ''}",
                  dict(E=a.E, E_siamese=a.E_siamese, folds=a.folds, n_pairs=N_PAIRS, rows=rows, contrasts=diffs))
+
+
+# ----------------------------------------------------------------------------- window pairs
+
+N_WIN_BOOT = 1000        # replicates (people and seeds resampled) of the window-pair AUROC intervals
+FARS = (0.01, 0.10)      # false-accept rates at which the share of same-person pairs accepted is given
+WIN_SCORINGS = ("network", "measurements", "network + measurements",
+                "measurements, two-day weights", "network + measurements, two-day weights")
+
+
+def window_blocks(e, ok, seq, people):
+    """The windows of one recording, cut as unit_scores cuts its probe units: WINDOW consecutive
+    frames (rows ok, in frame order) of each person in people. (subject of each window, the windows
+    as index arrays into e)."""
+    subj, blocks = [], []
+    p = np.where((e["seq"] == seq) & ok & np.isin(e["subject"], people))[0]
+    for s in np.unique(e["subject"][p]):
+        idx = p[e["subject"][p] == s]
+        idx = idx[np.argsort(e["frame"][idx], kind="stable")]
+        for i in range(0, len(idx) - WINDOW + 1, WINDOW):
+            subj.append(s)
+            blocks.append(idx[i:i + WINDOW])
+    return np.array(subj), blocks
+
+
+def window_codes(F, blocks):
+    """Each window's code: the mean of its frames' L2-normalised features, normalised again."""
+    F = F.astype(np.float32)
+    F = F / np.maximum(np.linalg.norm(F, axis=1, keepdims=True), 1e-12)
+    W = np.stack([F[b].mean(0) for b in blocks])
+    return W / np.maximum(np.linalg.norm(W, axis=1, keepdims=True), 1e-12)
+
+
+def window_measures(M, rows, blocks):
+    """Each window's measurements: the per-column median over its frames (NaN where none measured)."""
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.stack([np.nanmedian(M[rows[b]], 0) for b in blocks])
+
+
+def measure_pair_scores(A, B, w):
+    """Minus the root mean square of the weighted differences between every window of A and every
+    window of B, over the columns both have (NaN where they share none)."""
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return -np.sqrt(np.nanmean(((A[:, None, :] - B[None, :, :]) * w) ** 2, 2))
+
+
+def fold_pairs(fg, fp):
+    """{(f, g), f <= g: where a pair's two people lie in folds f and g}."""
+    lo, hi = np.minimum.outer(fg, fp), np.maximum.outer(fg, fp)
+    return {(f, g): (lo == f) & (hi == g) for f in np.unique(lo) for g in np.unique(hi) if f <= g
+            and ((lo == f) & (hi == g)).any()}
+
+
+def pair_weights(ex, two28):
+    """{(f, g): measurement weights} learnt (drift_weights) from the people outside folds f and g."""
+    folds = test_folds(two28)
+    return {(f, g): drift_weights(ex.M, *ex.drift_rows,
+                                  sorted(set(two28) - set(folds[f]) - set(folds[g])))
+            for f in range(len(folds)) for g in range(f, len(folds))}
+
+
+def measure_pair_two_day(A, B, fg, fp, W):
+    """measure_pair_scores with each pair's weights learnt without the pair's two folds."""
+    S = np.full((len(A), len(B)), np.nan)
+    for k, sel in fold_pairs(fg, fp).items():
+        S[sel] = measure_pair_scores(A, B, W[k])[sel]
+    return S
+
+
+def znorm_by_others(S, fg, fp, imp):
+    """Each pair's score standardised by the different-person pairs (imp) whose two people both lie
+    outside the pair's two folds, so nothing of the pair's own people sets it; a pair not scored
+    (NaN) gets 0, the different-person mean."""
+    Z = np.zeros(S.shape)
+    for (f, g), sel in fold_pairs(fg, fp).items():
+        out = ~np.isin(fg, [f, g])[:, None] & ~np.isin(fp, [f, g])[None, :]
+        ref = S[imp & out & np.isfinite(S)]
+        Z[sel] = (S[sel] - ref.mean()) / max(float(ref.std()), 1e-12)
+    Z[~np.isfinite(Z)] = 0.0
+    return Z
+
+
+def tar_at(pos, neg, far):
+    """Share of same-person pairs accepted at the threshold that accepts the share far of the
+    different-person pairs (a pair is accepted above the threshold)."""
+    return float((pos > np.quantile(neg, 1 - far)).mean())
+
+
+def cmd_winpairs(a):
+    """The goal's measure: are a few seconds of images and another few seconds of images the same
+    person? Every window (WINDOW consecutive full-body frames) of the gallery recording of the 28
+    is paired with every window of their probe recording: same-person pairs against
+    different-person pairs, all of them. Scores: the cosine of the two windows' codes
+    (window_codes); minus the distance between their median measurements, with equal weights or
+    with two-day weights learnt from the people outside the pair's two folds (pair_weights); each
+    standardised by the different-person pairs of the people outside the pair's two folds
+    (znorm_by_others), and summed for network + measurements. Nothing is fitted on a pair's own
+    people. Reported per cell, protocol and scoring: AUROC with a 95% interval resampling people
+    and seeds (boot_auroc, N_WIN_BOOT), the equal error rate, and the share of same-person pairs
+    accepted at 1% and 10% false accepts; paired AUROC contrasts on identical pairs and draws:
+    measurements added, two-day weights against equal, and each network against triplet."""
+    ex = Extra(a.prep, True)
+    cells = {k: v for k, v in cells_main(a).items() if k[2] in nets(a)}
+    rows, reps_of, cache = [], {}, {}
+    for (mod, cond, how), files in sorted(cells.items()):
+        for name, (gseq, pseq) in PROTOCOLS.items():
+            per, pts, sizes = {sc: [] for sc in WIN_SCORINGS}, {sc: [] for sc in WIN_SCORINGS}, None
+            for seed in sorted(files):
+                e = load_emb(files[seed])
+                ok = ex.full_body[e["rows"]]
+                two28 = sorted(set(e["subject"][e["seq"] != SEQ_A].tolist()))
+                people = np.array(two28)
+                fold = {s: f for f, h in enumerate(test_folds(two28)) for s in h}
+                gs, gb = window_blocks(e, ok, gseq, two28)
+                ps, pb = window_blocks(e, ok, pseq, two28)
+                fg, fp = np.array([fold[s] for s in gs]), np.array([fold[s] for s in ps])
+                same = gs[:, None] == ps[None, :]
+                if tuple(two28) not in cache:
+                    cache[tuple(two28)] = pair_weights(ex, two28)
+                Ag, Ap = window_measures(ex.M, e["rows"], gb), window_measures(ex.M, e["rows"], pb)
+                z = lambda S: znorm_by_others(S, fg, fp, ~same)
+                zn = z(window_codes(e["feats"], gb) @ window_codes(e["feats"], pb).T)
+                ze = z(measure_pair_scores(Ag, Ap, np.ones(ex.M.shape[1])))
+                zt = z(measure_pair_two_day(Ag, Ap, fg, fp, cache[tuple(two28)]))
+                I, J = np.broadcast_arrays(np.searchsorted(people, gs)[:, None], np.searchsorted(people, ps)[None, :])
+                sizes = dict(gallery_windows=len(gb), probe_windows=len(pb), same_pairs=int(same.sum()),
+                             different_pairs=int((~same).sum()), people=len(people))
+                for sc, S in zip(WIN_SCORINGS, (zn, ze, zn + ze, zt, zn + zt)):
+                    pos, neg = S[same], S[~same]
+                    per[sc].append([(pos, I[same], neg, np.stack([I[~same], J[~same]], 1))])
+                    pts[sc].append((auroc(pos, neg), eer(pos, neg), *(tar_at(pos, neg, f) for f in FARS)))
+            for sc in WIN_SCORINGS:
+                reps = boot_auroc(per[sc], sizes["people"], N_WIN_BOOT)
+                reps_of[(mod, cond, how, name, sc)] = (reps, sorted(files))
+                m = np.mean(pts[sc], 0)
+                rows.append(dict(modality=mod, input=cond, network=how, protocol=name, scoring=sc,
+                                 seeds=sorted(files), **sizes, auroc=float(m[0]),
+                                 lo=float(np.percentile(reps, 2.5)), hi=float(np.percentile(reps, 97.5)),
+                                 auroc_per_seed=[float(p[0]) for p in pts[sc]], eer=float(m[1]),
+                                 **{f"tar_far{round(100 * f)}": float(v) for f, v in zip(FARS, m[2:])}))
+    contrasts = []
+    for (mod, cond, how, name, sc), (reps, seeds) in sorted(reps_of.items()):
+        against = []
+        if sc == "network + measurements":
+            against.append(("measurements added", (mod, cond, how, name, "network")))
+        if sc.endswith("two-day weights"):
+            against.append(("two-day weights minus equal", (mod, cond, how, name, sc[:-len(", two-day weights")])))
+        if sc != "measurements" and not sc.startswith("measurements,"):
+            against += [(what, (mod, cond, ref, name, sc)) for what, ref in against_of(how, a)]
+        for what, other in against:
+            if other not in reps_of or reps_of[other][1] != seeds:
+                continue
+            d = reps - reps_of[other][0]
+            this = next(r["auroc"] for r in rows if (r["modality"], r["input"], r["network"], r["protocol"],
+                                                       r["scoring"]) == (mod, cond, how, name, sc))
+            ref_a = next(r["auroc"] for r in rows if (r["modality"], r["input"], r["network"], r["protocol"],
+                                                        r["scoring"]) == other)
+            contrasts.append(dict(contrast=what, modality=mod, input=cond, network=how, protocol=name,
+                                  scoring=sc, diff=this - ref_a, lo=float(np.nanpercentile(d, 2.5)),
+                                  hi=float(np.nanpercentile(d, 97.5))))
+    print(f"window against window: {WINDOW} consecutive full-body frames on each side, every pair of the 28, "
+          "scores standardised by the different-person pairs of the people outside the pair's two folds")
+    print(f"{'modality':8s} {'input':15s} {'network':20s} {'protocol':14s} {'scoring':40s} windows  "
+          "AUROC [95% interval]   EER    accepted at 1% / 10% false accepts")
+    for r in rows:
+        print(f"{r['modality']:8s} {r['input']:15s} {r['network']:20s} {r['protocol']:14s} {r['scoring']:40s} "
+              f"{r['gallery_windows']}/{r['probe_windows']}  {r['auroc']:.3f} [{r['lo']:.3f}, {r['hi']:.3f}]  "
+              f"{100 * r['eer']:5.1f}%  {100 * r['tar_far1']:5.1f}% / {100 * r['tar_far10']:5.1f}%")
+    for c in contrasts:
+        print(f"{c['contrast']}, AUROC, {c['modality']} {c['input']} {c['network']}, {c['protocol']}, {c['scoring']}: "
+              f"{c['diff']:+.3f} [{c['lo']:+.3f}, {c['hi']:+.3f}]")
+    write_result(a.out, f"winpairs_{tag_E(a)}", dict(E=a.E, E_siamese=a.E_siamese, window=WINDOW,
+                                                     rows=rows, contrasts=contrasts))
 
 
 # ----------------------------------------------------------------------------- view
@@ -2436,6 +2620,12 @@ def main(argv=None):
                            help="best: the best score; tnorm: each score against the probe's scores with "
                                 "the 22 training people (known strangers); consistency: the share of a "
                                 "window's or walk's frames that point to the same person")
+    p = sub.add_parser("winpairs")
+    p.add_argument("--out", required=True)
+    p.add_argument("--E", type=int, required=True, choices=CKPTS, help="checkpoint of the triplet networks")
+    p.add_argument("--E-siamese", type=int, choices=CKPTS,
+                   help="checkpoint of the other networks; without it they are not scored")
+    p.add_argument("--prep", required=True, help="the full-body frames and the body measurements")
     a = ap.parse_args(argv)
     if a.cmd == "runs":
         print("\n".join(run_lines(a.group, a.net)))
@@ -2466,7 +2656,7 @@ def main(argv=None):
                      "one at a time, not with --E-siamese (the Siamese head) or --measure-only (no network score)")
         {"pilot": cmd_pilot, "table": cmd_table, "folds": cmd_folds, "reject": cmd_reject,
          "pairs": cmd_pairs, "view": cmd_view, "casia": cmd_casia, "grid": cmd_grid,
-         "ensemble": cmd_ensemble, "relief": cmd_relief}[a.cmd](a)
+         "ensemble": cmd_ensemble, "relief": cmd_relief, "winpairs": cmd_winpairs}[a.cmd](a)
 
 
 if __name__ == "__main__":

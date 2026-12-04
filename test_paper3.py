@@ -463,6 +463,58 @@ def main():
               and set(tw_r) == set(tow_r) == set(eq_t) and ref_ok
               and len(tw["two_day_minus_equal"]) == len(tw["rows"]) == len(tw["nearest_minus_median"])
               and all(r["rank1"] > 0.5 for r in tow["rows"] if r["protocol"] == "cross"))
+        # window against window (the goal's measure)
+        two28_t = sorted(set(e["subject"][e["seq"] != T].tolist()))
+        PW = paper3.pair_weights(ex, two28_t)
+        learn01 = sorted(set(two28_t) - set(folds_t[0]) - set(folds_t[1]))
+        fbE = ex.full_body[e["rows"]]
+        ws, wb = paper3.window_blocks(e, fbE, Wk, two28_t)
+        o_win = argparse.Namespace(unit="window", full_body=True, measure=False, measure_only=False, measure_on="all")
+        uw = paper3.unit_scores(e, T, Wk, o_win, ex)
+        Wc = paper3.window_codes(e["feats"], wb[:1])
+        m0 = e["feats"][wb[0]] / np.linalg.norm(e["feats"][wb[0]], axis=1, keepdims=True)
+        gsw, gbw = paper3.window_blocks(e, fbE, T, two28_t)
+        fgw = np.array([{s: f for f, h in enumerate(folds_t) for s in h}[s] for s in gsw])
+        fpw = np.array([{s: f for f, h in enumerate(folds_t) for s in h}[s] for s in ws])
+        Sw = paper3.window_codes(e["feats"], gbw) @ paper3.window_codes(e["feats"], wb).T
+        impw = gsw[:, None] != ws[None, :]
+        Zw = paper3.znorm_by_others(Sw, fgw, fpw, impw)
+        inv0 = (fgw == 0)[:, None] | (fpw == 0)[None, :]
+        Sw2 = Sw.copy()
+        Sw2[inv0] += 5.0             # every pair with a fold-0 person moved by 5
+        dZ = paper3.znorm_by_others(Sw2, fgw, fpw, impw) - Zw
+        fpw_of = paper3.fold_pairs(fgw, fpw)
+        own0 = [k for k in fpw_of if 0 in k]   # their standardisation never uses fold 0: they move by 5 / SD alone
+        own0_ok = len(own0) == 4 and all(np.allclose(dZ[fpw_of[k]], dZ[fpw_of[k]][0]) and dZ[fpw_of[k]][0] > 0
+                                         for k in own0)
+        k23 = fpw_of[(2, 3)]
+        paper3.main(["winpairs", "--out", out, "--E", "2", "--prep", prep])
+        wp = latest("winpairs_E2")
+        wkey = lambda r: (r["modality"], r["input"], r["network"], r["protocol"], r["scoring"])
+        wrows = {wkey(r): r for r in wp["rows"]}
+        wcells = {k[:3] for k in wrows}
+        added = [c for c in wp["contrasts"] if c["contrast"] == "measurements added"]
+        check("window against window: the pair weights of one fold equal --measure-weights two-day's, those of "
+              "two folds come from the people outside both; the probe windows are the table's window units; a "
+              "window's code is the normalised mean of its normalised frames; moving every pair with a fold-0 person "
+              "by 5 moves the standardised score of each pair with a fold-0 person by one constant per fold pair "
+              "(its reference never holds fold 0) and moves the fold-2-3 pairs (whose reference does); every cell has 4 protocols x 5 scorings, AUROC inside [0, 1], "
+              "more accepted at 10% than at 1% false accepts, and 'measurements added' is the difference of the "
+              "two rows",
+              all(np.allclose(PW[(f, f)], ex.W[f]) for f in range(4)) and len(PW) == 10
+              and np.allclose(PW[(0, 1)], paper3.drift_weights(ex.M, *ex.drift_rows, learn01))
+              and not np.allclose(PW[(0, 1)], ex.W[0])
+              and np.array_equal(ws, uw[2]) and len(wb) == len(uw[2])
+              and np.allclose(Wc[0], m0.mean(0) / np.linalg.norm(m0.mean(0)), atol=1e-6)
+              and own0_ok and k23.any() and not np.allclose(dZ[k23], 0)
+              and len(wrows) == len(wcells) * 4 * 5 and len(wcells) > 0
+              and all(0 <= r["lo"] <= r["hi"] <= 1 and 0 <= r["auroc"] <= 1 and r["tar_far10"] >= r["tar_far1"]
+                      for r in wp["rows"])
+              and len(added) == len(wcells) * 4
+              and all(abs(c["diff"] - wrows[(c["modality"], c["input"], c["network"], c["protocol"],
+                                              "network + measurements")]["auroc"]
+                          + wrows[(c["modality"], c["input"], c["network"], c["protocol"], "network")]["auroc"]) < 1e-9
+                      for c in added))
         # network features, toy: b first session (0.6, 0.8) and (0.6, -0.8), normalised mean (1, 0) (not
         # normalised: (0.6, 0)), second (0.6, 0.8) -> (0.16, 0.64); c prototype (0, 1), second (0, 1) and
         # (0.6, 0.8) -> (0.18, 0.02); fold 0 from b and c: (0.17, 0.33) (frames pooled instead: (0.173, 0.227));
