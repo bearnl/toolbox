@@ -14,6 +14,7 @@ import numpy as np
 import paper3
 
 S = 32                     # image size of the synthetic prep
+CROWN = ["hw_100", "hw_800", "ht_100", "hc_100", "ha_100", "r_200_700"]   # stand-in crown-anchored bands
 FAILS = []
 
 
@@ -43,13 +44,17 @@ def make_prep(d):
     cues = np.tile([5000.0, 0.0, 0.0], (n, 1))
     clipped = (man["seq"] == "Testing/Walking") & (man["frame"] < 40)    # 4 frames per person
     cues[clipped, 2] = 1.0
+    cues[(man["seq"] == "Testing/Walking") & (man["frame"] == 0), 1] = 1.0  # 1 of the 4 also cut at the top
     np.savez(os.path.join(d, "cues.npz"), cues=cues, feats=np.array(["n_person_px", "top_touch", "bot_touch"]))
     from hiride_metric import BASE_METRIC
     pid = np.array([int(x) for x in man["subject"]], dtype=np.float32)
     F = np.stack([1000 + 7 * pid * (k + 1) + rng.normal(0, 5, n) for k in range(len(BASE_METRIC) + 1)], 1)
+    r1 = np.random.default_rng(1)                                       # the main draws stay as they were
+    FC = np.stack([300 + 5 * pid * (k + 1) + r1.normal(0, 5, n) for k in range(len(CROWN))], 1)
+    FC[np.arange(n) % 9 == 2, 0] = 0.0                                  # hw_100 not measured
     have = np.arange(n) % 10 != 3                                       # some frames have none
-    np.savez(os.path.join(d, "metric_features.npz"), feats=F[have].astype(np.float32),
-             names=np.array(list(BASE_METRIC) + ["stand_dist_mm"]), manifest_row=np.where(have)[0])
+    np.savez(os.path.join(d, "metric_features.npz"), feats=np.hstack([F, FC])[have].astype(np.float32),
+             names=np.array(list(BASE_METRIC) + ["stand_dist_mm"] + CROWN), manifest_row=np.where(have)[0])
     mask = np.zeros((S, S), np.uint8); mask[6:26, 12:20] = 1
     for tag, name in (("training", "Training"), ("testing_still", "Testing/Still"),
                       ("testing_walking", "Testing/Walking")):
@@ -417,6 +422,86 @@ def main():
         check("measurements on full-body frames: the gallery's measurement prototypes leave out its clipped frames "
               "(Walking as gallery, 4 clipped per person)",
               gm.sum() == g_w.sum() - 112 and np.allclose(Sr - paper3.standardise(Srn), want))
+        check("crown bands: valid where the crown is in view and the band lies wholly above the lowest visible "
+              "point (offset + 40 mm <= stature); nothing where stature is unknown or the crown is cut",
+              np.array_equal(paper3.crown_valid(["hw_100", "r_200_700", "hc_800"], np.array([600, 800, np.nan, 2000.0]),
+                                                np.array([True, True, True, False])),
+                             [[True, False, False], [True, True, False], [False] * 3, [False] * 3]))
+        Xw = np.array([[1.0, 0.0], [3.0, 2.0], [10.0, 5.0], [14.0, 7.0]])
+        okw = np.ones((4, 2), bool); okw[3, 1] = False
+        check("within-person scale: 0.0 and invalid values become NaN; each column over its pooled within-person SD "
+              "(1 where it is 0)",
+              np.allclose(paper3.within_scaled(Xw, okw, np.ones(4, bool), np.array(["a", "a", "b", "b"])),
+                          [[1 / np.sqrt(2.5), np.nan], [3 / np.sqrt(2.5), 2], [10 / np.sqrt(2.5), 5],
+                           [14 / np.sqrt(2.5), np.nan]], equal_nan=True))
+        Xc = np.array([[0, 0, 1], [3, np.nan, 1], [0, 4, np.nan], [np.nan] * 3])
+        check("clip distance: only the columns the probe and every candidate have (column 1 dropped for all, b "
+              "lacks it); a probe without any gets zeros",
+              np.allclose(paper3.clip_scores(Xc, np.array([0, 1]), np.array(["a", "b"]), np.array([2, 3]),
+                                             np.array(["a", "b"])), [[0, -3], [0, 0]]))
+        man_ = np.load(os.path.join(prep, "manifest.npz"), allow_pickle=False)
+        cu = np.load(os.path.join(prep, "cues.npz"), allow_pickle=False)
+        mf = np.load(os.path.join(prep, "metric_features.npz"), allow_pickle=False)
+        have = np.zeros(len(man_["frame"]), bool); have[mf["manifest_row"]] = True
+        top = cu["cues"][:, 1] > 0
+        hw_sent = np.zeros(len(have), bool)
+        hw_sent[mf["manifest_row"][mf["feats"][:, list(mf["names"]).index("hw_100")] == 0]] = True
+        r22 = np.isin(man_["subject"], [f"{i:03d}" for i in range(22)]) & (man_["seq"] == "Training")
+
+        def sd_ok(X):                # pooled within-person SD of each column over the 22's Training frames
+            res = [X[r22 & (man_["subject"] == q)] - np.nanmean(X[r22 & (man_["subject"] == q)], 0)
+                   for q in sorted(set(man_["subject"][r22].tolist()))]
+            return np.allclose(np.nanstd(np.concatenate(res), 0), 1, atol=1e-9)
+
+        from hiride_metric import BASE_METRIC
+        raw = np.full((len(have), 12), np.nan, np.float32)    # step 1's z-scored twelve, rebuilt by hand
+        raw[mf["manifest_row"]] = mf["feats"][:, [i for i, nm in enumerate(mf["names"]) if str(nm) in BASE_METRIC]]
+        raw = raw.astype(np.float64)
+        mu_, sd_ = raw[have & r22].mean(0), raw[have & r22].std(0)
+        step1_M = (raw - mu_) / np.where(sd_ > 0, sd_, 1.0)
+        check("clip measurements in Extra: the twelve NaN exactly off full-body frames and frames without "
+              "measurements; the crown bands NaN exactly where the crown is cut, without measurements, and in hw_100 "
+              "at its 0.0 marks; every column at within-person SD 1 over the 22's Training frames; ex.M still "
+              "step 1's z-scored twelve",
+              ex.M12.shape[1] == 12 and ex.MC.shape[1] == len(CROWN)
+              and np.array_equal(np.isnan(ex.M12), np.repeat((~ex.full_body | ~have)[:, None], 12, 1))
+              and np.array_equal(np.isnan(ex.MC[:, 1:]), np.repeat((top | ~have)[:, None], len(CROWN) - 1, 1))
+              and np.array_equal(np.isnan(ex.MC[:, 0]), top | ~have | hw_sent) and hw_sent.sum() > 0
+              and sd_ok(ex.M12) and sd_ok(ex.MC) and np.array_equal(ex.M, step1_M, equal_nan=True))
+        p3 = os.path.join(d, "prep_x3")
+        os.makedirs(p3)
+        for fn in ("manifest.npz", "cues.npz"):
+            np.savez(os.path.join(p3, fn), **{k_: np.load(os.path.join(prep, fn), allow_pickle=False)[k_]
+                                              for k_ in np.load(os.path.join(prep, fn), allow_pickle=False).files})
+        r28 = np.isin(man_["subject"][mf["manifest_row"]], [f"{i:03d}" for i in range(22, 50)])
+        np.savez(os.path.join(p3, "metric_features.npz"), feats=np.where(r28[:, None], 3 * mf["feats"], mf["feats"]),
+                 names=mf["names"], manifest_row=mf["manifest_row"])
+        ex3 = paper3.Extra(p3, True)
+        t28 = np.isin(man_["subject"], [f"{i:03d}" for i in range(22, 50)])
+        check("nothing in the clip measurements is fitted on the 28: their measurements times 3 leave the 22's "
+              "rows unchanged and give exactly 3 times on the 28's",
+              all(np.allclose(A3[~t28], A[~t28], equal_nan=True) and np.allclose(A3[t28], 3 * A[t28], equal_nan=True)
+                  for A, A3 in ((ex.M12, ex3.M12), (ex.MC, ex3.MC))))
+        o_cl = argparse.Namespace(unit="frame", full_body=False, measure=True, measure_only=False, measure_on="clip")
+        o_clo = argparse.Namespace(unit="frame", full_body=False, measure=False, measure_only=True, measure_on="clip")
+        Sc, cands_, _, prow_c = paper3.unit_scores(e, "Training", "Testing/Walking", o_cl, ex)
+        Sco = paper3.unit_scores(e, "Training", "Testing/Walking", o_clo, ex)[0]
+        gT = e["seq"] == "Training"
+        G = (e["rows"][gT], e["subject"][gT])
+        wh, tc = ex.full_body[prow_c], top[prow_c]
+        fc = ~wh & ~tc
+        std = paper3.standardise
+        check("measurements by clip, across sessions per frame: all 336 probe frames; the 224 with the whole body "
+              "get the twelve, the 84 cut only at the feet the crown bands, the 28 cut at the top the network alone "
+              "(and zeros with the measurements alone)",
+              len(Sc) == 336 and (wh.sum(), fc.sum(), tc.sum()) == (224, 84, 28) and np.array_equal(prow_c, prow)
+              and np.allclose(Sc[wh], std(Sn[wh]) + std(paper3.clip_scores(ex.M12, *G, prow_c[wh], cands_)))
+              and np.allclose(Sc[fc], std(Sn[fc]) + std(paper3.clip_scores(ex.MC, *G, prow_c[fc], cands_)))
+              and np.allclose(Sc[tc], std(Sn[tc])) and np.allclose(Sco[tc], 0)
+              and not np.allclose(Sc[fc], std(Sn[fc])))
+        paper3.main(["table", "--out", out, "--E", "2", "--prep", prep, "--measure", "--measure-on", "clip"])
+        mclip = {(r["modality"], r["input"], r["network"], r["protocol"]): r["rank1"]
+                 for r in latest("table_E2_frame_measure_on-clip")["rows"]}
         ppl, Rp = paper3.person_rates([(np.array([1.0, 1, 1, 0]), np.array(["a", "a", "a", "b"]))])
         check("per person: a named 3 of 3 times and b 0 of 1 gives 1 and 0, so 0.5 (0.75 per unit)",
               list(ppl) == ["a", "b"] and np.allclose(Rp, [[1, 0]])
@@ -440,9 +525,9 @@ def main():
                  for key, tb in (("net", t), ("measure", m), ("fullbody", latest("table_E2_frame_fullbody")),
                                  ("window", w))}
         c0, cfb = cell("all", "none", "frame"), cell("all", "full-body frames", "frame")
-        check("grid: 11 cells x 2 protocols x 24 settings; the network on single frames of all probes minus itself "
+        check("grid: 11 cells x 2 protocols x 36 settings; the network on single frames of all probes minus itself "
               "is exactly 0 [0, 0]; every rate and interval within [0, 1] and ordered",
-              len(gr) == 11 * 2 * 24 and c0 is not None and (c0["minus_frame"], c0["minus_frame_lo"],
+              len(gr) == 11 * 2 * 36 and c0 is not None and (c0["minus_frame"], c0["minus_frame_lo"],
                                                              c0["minus_frame_hi"]) == (0.0, 0.0, 0.0)
               and all(0 <= r["lo"] <= r["hi"] <= 1 and r["minus_frame_lo"] <= r["minus_frame_hi"] for r in gr))
         check("grid per unit matches table: network, network + measurements on every frame, full-body probes, "
@@ -453,6 +538,22 @@ def main():
               and abs(cell("all", "none", "window")["unit_rank1"] - rank1["window"]) < 1e-12
               and cell("full-body", "none", "frame")["n_units"] == 224
               and (cfb["n_units"], cfb["n_people"]) == (336, 28))
+        ccl = cell("all", "by clip", "frame")
+        vs = [r for r in gr if r["against"]]
+        pair = lambda r: [x for x in gr if (x["modality"], x["input"], x["network"], x["protocol"], x["probes"],
+                                            x["measurements"], x["unit"]) == (r["modality"], r["input"], r["network"],
+                                                                              r["protocol"], r["probes"], r["against"],
+                                                                              r["unit"])][0]
+        check("grid by clip: matches table --measure-on clip and is at least the measurements on full-body frames "
+              "(the stand-in's crown bands identify people); by clip (alone) minus full-body frames (alone) is the "
+              "paired difference with its interval around it; every other row has no such contrast",
+              abs(ccl["unit_rank1"] - mclip[k]) < 1e-12 and mclip[k] >= cfb["unit_rank1"]
+              and (ccl["n_units"], ccl["n_people"]) == (336, 28) and len(vs) == 11 * 2 * 2 * 2 * 3
+              and {r["measurements"] for r in vs} == {"by clip", "by clip alone"}
+              and all(r["against"] == {"by clip": "full-body frames", "by clip alone": "alone"}[r["measurements"]]
+                      and abs(r["minus_step1"] - (r["person_rank1"] - pair(r)["person_rank1"])) < 1e-12
+                      and r["minus_step1_lo"] - 1e-12 <= r["minus_step1"] <= r["minus_step1_hi"] + 1e-12 for r in vs)
+              and all(r["minus_step1"] is None for r in gr if not r["against"]))
         paper3.main(["folds", "--out", out, "--E", "2"])
         f = latest("folds_E2_frame")
         check("folds: both arms pooled over 4 folds and two minus one reported",

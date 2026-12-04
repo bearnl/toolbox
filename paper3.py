@@ -100,12 +100,20 @@ scored at S and compared with the triplet network. table, folds and reject also 
     --measure-on full-body      the measurements only from frames with the whole body in view
                                 (gallery prototypes and probe frames); a probe frame cut by the
                                 image edge keeps the network's score alone
+    --measure-on clip           paper 2's twelve on frames with the whole body in view; its
+                                crown-anchored bands on frames whose crown is in view but whose
+                                feet are cut, each band only where it lies wholly above the
+                                lowest visible point; nothing where the crown is cut; 0.0 read
+                                as not measured; each column scaled by the 22's pooled
+                                within-person SD; distance over the columns the probe and every
+                                candidate have
     python paper3.py grid --out <folder> --prep $SCRATCH/hiride2/prep --E <E>
                                 every combination of those options (probes all or full-body x
-                                measurements none, every frame, full-body frames or alone x
-                                frame, window, recording), same and cross, per person with
-                                people and seeds resampled, each minus the network on single
-                                frames; explored on the test people, so reported whole
+                                measurements none, every frame, full-body frames, alone, by clip or
+                                by clip alone x frame, window, recording), same and cross, per
+                                person with people and seeds resampled, each minus the network on
+                                single frames, and by clip (alone) minus full-body frames (alone),
+                                paired; explored on the test people, so reported whole
 
 Runs (python paper3.py runs <group> --net triplet | siamese | pairbce | contrastive | identity |
 pairbce-f; the lists of the other networks leave out the untrained runs, which have no loss of
@@ -780,10 +788,11 @@ class Extra:
 
     def __init__(self, prep, measure):
         from hiride_data import eligible_mask
-        man, _ = load_prep(prep)
+        man, keep = load_prep(prep)
         cues = np.load(os.path.join(prep, "cues.npz"), allow_pickle=False)
-        self.full_body = eligible_mask(cues["cues"], [str(f) for f in cues["feats"]], full_body=True)
-        self.M = None
+        feats = [str(f) for f in cues["feats"]]
+        self.full_body = eligible_mask(cues["cues"], feats, full_body=True)
+        self.M = self.M12 = self.MC = self.edge_agree = None
         if measure:                  # paper 2's twelve measurements, z-scored with the 22
             from hiride_fuse import load_metric
             full, have, cols, _ = load_metric(prep, man, "metric")
@@ -792,6 +801,59 @@ class Extra:
             ref = have & np.isin(man["subject"], train22) & (man["seq"] == SEQ_A)
             mu, sd = M[ref].mean(0), M[ref].std(0)
             self.M = (M - mu) / np.where(sd > 0, sd, 1.0)
+            # --measure-on clip: the twelve where the whole body is in view, the crown-anchored
+            # bands where the crown is in view, each scaled by the 22's within-person SD
+            names = [str(n) for n in np.load(os.path.join(prep, "metric_features.npz"))["names"]]
+            shape = load_metric(prep, man, "shape")[2]
+            crown = keep & (cues["cues"][:, feats.index("top_touch")] <= 0)
+            ref22 = keep & np.isin(man["subject"], train22) & (man["seq"] == SEQ_A)
+            stature = full[:, names.index("stature_mm")].astype(np.float64)
+            both = ~np.isnan(stature)    # the cue flags and paper 2's own should be the same edge test (grid prints it)
+            self.edge_agree = [float(np.mean((cues["cues"][both, feats.index(c)] > 0) == (full[both, names.index(m)] > 0)))
+                               for c, m in (("top_touch", "top_clip"), ("bot_touch", "bot_clip"))] + [int(both.sum())]
+            self.M12 = within_scaled(full[:, cols], self.full_body[:, None], ref22, man["subject"])
+            self.MC = within_scaled(full[:, shape], crown_valid([names[j] for j in shape], stature, crown),
+                                    ref22, man["subject"])
+
+
+def within_scaled(X, ok, ref, subj):
+    """X with NaN where nothing was measured (0.0 is paper 2's mark for a band of 30 points or fewer
+    and the ratios built on it; NaN a frame without measurements) or where a value is not valid
+    (ok False), each column divided by its pooled within-person SD over the rows ref (the 22's
+    Training frames, valid values only)."""
+    import warnings
+    X = np.where(ok & (X != 0), X, np.nan).astype(np.float64)
+    R, s = X[ref], subj[ref]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for q in np.unique(s):
+            R[s == q] -= np.nanmean(R[s == q], 0)
+        sd = np.nanstd(R, 0)
+    return X / np.where(sd > 0, sd, 1.0)
+
+
+def crown_valid(names, stature, crown):
+    """Where a crown-anchored value was measured whole: the crown is in view and the column's
+    lowest band (its largest offset below the crown, plus paper 2's half band) lies above the
+    lowest visible point (stature_mm below the crown)."""
+    from hiride_metric import BAND_HALF_MM
+    reach = np.array([max(int(t) for t in n.split("_")[1:]) for n in names]) + BAND_HALF_MM
+    with np.errstate(invalid="ignore"):
+        return crown[:, None] & (reach[None, :] <= stature[:, None])
+
+
+def clip_scores(X, grows, gsub, prows, cands):
+    """Minus the root mean square difference between each probe frame and the per-column median of
+    each candidate's gallery frames (NaN: not measured), over the columns the probe has and every
+    candidate's median has, so all candidates of a probe are compared on the same columns. A probe
+    with none gets zeros (no information)."""
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        proto = np.stack([np.nanmedian(X[grows[gsub == c]], 0) for c in cands])
+        proto[:, ~np.isfinite(proto).all(0)] = np.nan
+        S = -np.sqrt(np.nanmean((X[prows][:, None, :] - proto[None]) ** 2, 2))
+    return np.where(np.isfinite(S), S, 0.0)
 
 
 def measure_scores(M, grows, gsub, prows, cands):
@@ -828,12 +890,17 @@ def unit_scores(e, gseq, pseq, a, ex, enrolled=None):
     hd = head_of(e)
     cands, S = scores(e["feats"][g], e["subject"][g], e["feats"][p], hd)
     if ex is not None and ex.M is not None and (a.measure or a.measure_only):
-        gm, pm = g, None
-        if a.measure_on == "full-body":  # measurements only from frames with the whole body in view
-            gm, pm = g & ex.full_body[e["rows"]], ex.full_body[e["rows"][p]]
-        S2 = standardise(measure_scores(ex.M, e["rows"][gm], e["subject"][gm], e["rows"][p], cands))
-        if pm is not None:
-            S2[~pm] = 0.0                # a probe frame cut by the image edge: no information
+        if a.measure_on == "clip":   # the twelve with the whole body in view, the crown bands where only the feet are cut
+            G, pr = (e["rows"][g], e["subject"][g]), e["rows"][p]
+            S2 = np.where(ex.full_body[pr][:, None], standardise(clip_scores(ex.M12, *G, pr, cands)),
+                          standardise(clip_scores(ex.MC, *G, pr, cands)))  # crown cut: zeros, the network alone
+        else:
+            gm, pm = g, None
+            if a.measure_on == "full-body":  # measurements only from frames with the whole body in view
+                gm, pm = g & ex.full_body[e["rows"]], ex.full_body[e["rows"][p]]
+            S2 = standardise(measure_scores(ex.M, e["rows"][gm], e["subject"][gm], e["rows"][p], cands))
+            if pm is not None:
+                S2[~pm] = 0.0            # a probe frame cut by the image edge: no information
         S = S2 if a.measure_only else standardise(S) + S2
     rule = getattr(a, "rule", "best")
     C = scores(e["cohort_feats"], e["cohort_subject"], e["feats"][p], hd)[1] if rule == "tnorm" else None
@@ -878,7 +945,8 @@ def best_constant(subj):
 
 
 def setting(a):
-    on = "_on-fullbody" if (a.measure or a.measure_only) and a.measure_on == "full-body" else ""
+    on = ({"full-body": "_on-fullbody", "clip": "_on-clip"}.get(a.measure_on, "")
+          if a.measure or a.measure_only else "")
     return f"{a.unit}{'_fullbody' if a.full_body else ''}{'_measure' if a.measure else ''}{on}"
 
 
@@ -1071,32 +1139,44 @@ def people_seeds_interval(R, seed=0):
     return value, float(lo), float(hi)
 
 
-GRID_MEASURE = ("none", "every frame", "full-body frames", "alone")
+CLIP_SENTENCE = ("paper 2's twelve on frames with the whole body in view; its crown-anchored bands on frames "
+                 "whose crown is in view but whose feet are cut, each band only where it lies wholly above "
+                 "the lowest visible point; nothing where the crown is cut; 0.0 read as not measured; each "
+                 "column scaled by the 22's pooled within-person SD; distance over the columns the probe and "
+                 "every candidate have")
+GRID_MEASURE = ("none", "every frame", "full-body frames", "alone", "by clip", "by clip alone")
+GRID_ON = {"full-body frames": "full-body", "by clip": "clip", "by clip alone": "clip"}
+GRID_AGAINST = {"by clip": "full-body frames", "by clip alone": "alone"}   # each paired with step 1's setting
 
 
 def cmd_grid(a):
     """Every scoring option on the same networks: probes (all, or full-body frames only) x body
     measurements (none; added on every frame; added only where the whole body is in view, in the
-    gallery and in the probes, the network still scoring every frame; alone) x unit (frame,
+    gallery and in the probes, the network still scoring every frame; alone; by clip, the
+    measurements by which edge cuts a frame, --measure-on clip; by clip alone) x unit (frame,
     window, recording), for each main cell in --out, same and cross sessions. These options were
     explored on the test people, so the grid is reported whole and no setting is chosen from it.
     Reported per person (each person's share of correctly named units, people weighted equally)
-    with a 95% interval from resampling people and seeds, and each setting minus the network on
-    single frames of all probes, paired on people and seeds."""
+    with a 95% interval from resampling people and seeds, each setting minus the network on
+    single frames of all probes, and by clip (alone) minus full-body frames (alone), paired on
+    people and seeds."""
     if not a.prep:
         sys.exit("error: grid needs --prep")
     ex, cells, rows = Extra(a.prep, True), cells_main(a), []
+    print(f"[clip] {ex.MC.shape[1]} crown columns; cue and measurement edge flags agree on {100 * ex.edge_agree[0]:.3f}% "
+          f"(top) and {100 * ex.edge_agree[1]:.3f}% (bottom) of {ex.edge_agree[2]} measured frames")
     for (mod, cond, how), files in sorted(cells.items()):
         embs = {s: load_emb(files[s]) for s in sorted(files)}
         for name in ("same", "cross"):
             gseq, pseq = PROTOCOLS[name]
-            base = None
+            base, done = None, {}
             for full_body in (False, True):
                 for meas in GRID_MEASURE:
                     for unit in ("frame", "window", "recording"):
-                        o = argparse.Namespace(unit=unit, full_body=full_body, measure=meas in GRID_MEASURE[1:3],
-                                               measure_only=meas == "alone",
-                                               measure_on="full-body" if meas == GRID_MEASURE[2] else "all")
+                        o = argparse.Namespace(unit=unit, full_body=full_body,
+                                               measure=meas in ("every frame", "full-body frames", "by clip"),
+                                               measure_only=meas.endswith("alone"),
+                                               measure_on=GRID_ON.get(meas, "all"))
                         parts = []
                         for s in sorted(files):
                             r, subj, _ = match(embs[s], gseq, pseq, o, ex)
@@ -1107,20 +1187,31 @@ def cmd_grid(a):
                         D = R[:, np.searchsorted(people, both)] - base[1][:, np.searchsorted(base[0], both)]
                         v, lo, hi = people_seeds_interval(R)
                         d, dlo, dhi = people_seeds_interval(D)
+                        done[full_body, meas, unit] = (people, R)
+                        vs = dict(against=None, minus_step1=None, minus_step1_lo=None, minus_step1_hi=None)
+                        if meas in GRID_AGAINST:  # the same probes and units: the same people and seeds
+                            p1, R1 = done[full_body, GRID_AGAINST[meas], unit]
+                            if not (np.array_equal(people, p1) and R.shape == R1.shape):
+                                sys.exit(f"error: grid {mod} {cond} {name}: {meas} and {GRID_AGAINST[meas]} differ in people")
+                            vs = dict(zip(("minus_step1", "minus_step1_lo", "minus_step1_hi"),
+                                          people_seeds_interval(R - R1)), against=GRID_AGAINST[meas])
                         rows.append(dict(modality=mod, input=cond, network=how, protocol=name, seeds=sorted(files),
                                          probes="full-body" if full_body else "all", measurements=meas, unit=unit,
                                          n_units=int(len(parts[0][1])), n_people=int(np.isfinite(R).any(0).sum()),
                                          unit_rank1=float(np.mean([p[0].mean() for p in parts])),
                                          person_rank1=v, lo=lo, hi=hi, minus_frame=d, minus_frame_lo=dlo,
-                                         minus_frame_hi=dhi))
+                                         minus_frame_hi=dhi, **vs))
     print("per-person rank-1 (people weighted equally) [95% interval, people and seeds resampled]; "
-          "minus: the same minus the network on single frames of all probes, paired")
+          "minus: the same minus the network on single frames of all probes, paired; vs: by clip (alone) "
+          "minus full-body frames (alone), paired")
     for r in rows:
         print(f"{r['modality']:5s} {r['input']:14s} {r['network']:10s} {r['protocol']:5s} probes {r['probes']:9s} "
               f"measurements {r['measurements']:16s} {r['unit']:9s} {r['n_units']:5d} units {r['n_people']:2d} people  "
               f"{100 * r['person_rank1']:5.1f} [{100 * r['lo']:5.1f}, {100 * r['hi']:5.1f}]  "
               f"(per unit {100 * r['unit_rank1']:5.1f})  minus {100 * r['minus_frame']:+5.1f} "
-              f"[{100 * r['minus_frame_lo']:+5.1f}, {100 * r['minus_frame_hi']:+5.1f}]")
+              f"[{100 * r['minus_frame_lo']:+5.1f}, {100 * r['minus_frame_hi']:+5.1f}]"
+              + (f"  vs {r['against']} {100 * r['minus_step1']:+5.1f} [{100 * r['minus_step1_lo']:+5.1f}, "
+                 f"{100 * r['minus_step1_hi']:+5.1f}]" if r["against"] else ""))
     write_result(a.out, f"grid_{tag_E(a)}", dict(E=a.E, E_siamese=a.E_siamese, n_boot=N_BOOT, rows=rows))
 
 
@@ -1792,9 +1883,9 @@ def main(argv=None):
         p.add_argument("--full-body", action="store_true")
         p.add_argument("--measure", action="store_true", help="add the body measurements to every network")
         p.add_argument("--measure-only", action="store_true", help="score the body measurements alone")
-        p.add_argument("--measure-on", choices=("all", "full-body"), default="all",
+        p.add_argument("--measure-on", choices=("all", "full-body", "clip"), default="all",
                        help="full-body: the measurements only from frames with the whole body in view (gallery "
-                            "and probes); the other probe frames keep the network's score alone")
+                            "and probes); the other probe frames keep the network's score alone. clip: " + CLIP_SENTENCE)
         if name == "folds":
             p.add_argument("--gallery7", action="store_true", help="only the fold's 7 test people in the gallery")
         if name == "reject":
