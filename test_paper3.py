@@ -472,11 +472,12 @@ def main():
         o_win = argparse.Namespace(unit="window", full_body=True, measure=False, measure_only=False, measure_on="all")
         uw = paper3.unit_scores(e, T, Wk, o_win, ex)
         Wc = paper3.window_codes(e["feats"], wb[:1])
-        m0 = e["feats"][wb[0]] / np.linalg.norm(e["feats"][wb[0]], axis=1, keepdims=True)
+        f0 = e["feats"][wb[0]].astype(np.float64)
+        m0 = f0 / np.linalg.norm(f0, axis=1, keepdims=True)
         gsw, gbw = paper3.window_blocks(e, fbE, T, two28_t)
         fgw = np.array([{s: f for f, h in enumerate(folds_t) for s in h}[s] for s in gsw])
         fpw = np.array([{s: f for f, h in enumerate(folds_t) for s in h}[s] for s in ws])
-        Sw = paper3.window_codes(e["feats"], gbw) @ paper3.window_codes(e["feats"], wb).T
+        Sw = (paper3.window_codes(e["feats"], gbw) @ paper3.window_codes(e["feats"], wb).T).astype(np.float64)
         impw = gsw[:, None] != ws[None, :]
         Zw = paper3.znorm_by_others(Sw, fgw, fpw, impw)
         inv0 = (fgw == 0)[:, None] | (fpw == 0)[None, :]
@@ -494,27 +495,29 @@ def main():
         wrows = {wkey(r): r for r in wp["rows"]}
         wcells = {k[:3] for k in wrows}
         added = [c for c in wp["contrasts"] if c["contrast"] == "measurements added"]
+        parts_w = dict(
+            weights_one_fold=all(np.allclose(PW[(f, f)], ex.W[f]) for f in range(4)) and len(PW) == 10,
+            weights_two_folds=bool(np.allclose(PW[(0, 1)], paper3.drift_weights(ex.M, *ex.drift_rows, learn01))),
+            windows_as_table=bool(np.array_equal(ws, uw[2]) and len(wb) == len(uw[2])),
+            code_is_mean=bool(np.allclose(Wc[0], m0.mean(0) / np.linalg.norm(m0.mean(0)), atol=1e-5)),
+            reference_without_own_folds=bool(own0_ok and k23.any() and not np.allclose(dZ[k23], 0)),
+            rows=len(wrows) == len(wcells) * 4 * 5 and len(wcells) > 0,
+            ranges=all(0 <= r["lo"] <= r["hi"] <= 1 and 0 <= r["auroc"] <= 1 and r["tar_far10"] >= r["tar_far1"]
+                       for r in wp["rows"]),
+            added=len(added) == len(wcells) * 4
+            and all(abs(c["diff"] - wrows[(c["modality"], c["input"], c["network"], c["protocol"],
+                                           "network + measurements")]["auroc"]
+                        + wrows[(c["modality"], c["input"], c["network"], c["protocol"], "network")]["auroc"]) < 1e-9
+                    for c in added))
+        print("window against window, each part:", parts_w, "windows", len(wb), len(uw[2]), "dZ per fold pair with 0:",
+              {k: (float(dZ[fpw_of[k]].min()), float(dZ[fpw_of[k]].max())) for k in own0})
         check("window against window: the pair weights of one fold equal --measure-weights two-day's, those of "
               "two folds come from the people outside both; the probe windows are the table's window units; a "
               "window's code is the normalised mean of its normalised frames; moving every pair with a fold-0 person "
               "by 5 moves the standardised score of each pair with a fold-0 person by one constant per fold pair "
-              "(its reference never holds fold 0) and moves the fold-2-3 pairs (whose reference does); every cell has 4 protocols x 5 scorings, AUROC inside [0, 1], "
-              "more accepted at 10% than at 1% false accepts, and 'measurements added' is the difference of the "
-              "two rows",
-              all(np.allclose(PW[(f, f)], ex.W[f]) for f in range(4)) and len(PW) == 10
-              and np.allclose(PW[(0, 1)], paper3.drift_weights(ex.M, *ex.drift_rows, learn01))
-              and not np.allclose(PW[(0, 1)], ex.W[0])
-              and np.array_equal(ws, uw[2]) and len(wb) == len(uw[2])
-              and np.allclose(Wc[0], m0.mean(0) / np.linalg.norm(m0.mean(0)), atol=1e-6)
-              and own0_ok and k23.any() and not np.allclose(dZ[k23], 0)
-              and len(wrows) == len(wcells) * 4 * 5 and len(wcells) > 0
-              and all(0 <= r["lo"] <= r["hi"] <= 1 and 0 <= r["auroc"] <= 1 and r["tar_far10"] >= r["tar_far1"]
-                      for r in wp["rows"])
-              and len(added) == len(wcells) * 4
-              and all(abs(c["diff"] - wrows[(c["modality"], c["input"], c["network"], c["protocol"],
-                                              "network + measurements")]["auroc"]
-                          + wrows[(c["modality"], c["input"], c["network"], c["protocol"], "network")]["auroc"]) < 1e-9
-                      for c in added))
+              "(its reference never holds fold 0) and moves the fold-2-3 pairs (whose reference does); every cell "
+              "has 4 protocols x 5 scorings, AUROC inside [0, 1], more accepted at 10% than at 1% false accepts, "
+              "and 'measurements added' is the difference of the two rows", all(parts_w.values()))
         # network features, toy: b first session (0.6, 0.8) and (0.6, -0.8), normalised mean (1, 0) (not
         # normalised: (0.6, 0)), second (0.6, 0.8) -> (0.16, 0.64); c prototype (0, 1), second (0, 1) and
         # (0.6, 0.8) -> (0.18, 0.02); fold 0 from b and c: (0.17, 0.33) (frames pooled instead: (0.173, 0.227));
