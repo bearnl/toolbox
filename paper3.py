@@ -98,6 +98,8 @@ scored at S and compared with the triplet network. table, folds and reject also 
                                 are standardised over the 28 candidates per probe and added,
                                 so no weight is chosen
     --measure-on full-body      the measurements only from frames with the whole body in view
+    --measure-match nearest     each probe frame against the mean distance to a candidate's
+                                NEAREST_K closest enrolment frames instead of their median
                                 (gallery prototypes and probe frames); a probe frame cut by the
                                 image edge keeps the network's score alone
     --measure-on clip           paper 2's twelve on frames with the whole body in view; its
@@ -193,6 +195,7 @@ PAIR_S, PAIR_COS = 10.0, 0.35
 POS_MARGIN, NEG_MARGIN = 1 - PAIR_COS - MARGIN / 2, 1 - PAIR_COS + MARGIN / 2
 GAP = 150                          # pilot probes start 150 frame numbers after the gallery
 WINDOW = 25                        # probe frames per decision with --unit window
+NEAREST_K = 5                      # enrolment frames per candidate with --measure-match nearest
 N_BOOT = 20000
 SEQ_A, SEQ_STILL, SEQ_WALK = "Training", "Testing/Still", "Testing/Walking"
 NET = "imagenet"                   # the initialisation of the trained networks
@@ -870,18 +873,30 @@ def clip_scores(X, grows, gsub, prows, cands, missing=0.0):
     return np.where(np.isfinite(S), S, missing)
 
 
-def measure_scores(M, grows, gsub, prows, cands, missing=0.0):
+def measure_scores(M, grows, gsub, prows, cands, missing=0.0, k=None):
     """Minus the Euclidean distance between each probe frame's measurements and the median of
-    each candidate's gallery frames. A probe without measurements gets `missing` (0.0: no
-    information; NaN: left out of its unit, --rule tnorm); a candidate without measured gallery
-    frames gets the probe's lowest score."""
+    each candidate's gallery frames; with k, minus the mean distance to the candidate's k nearest
+    gallery frames (the enrolment frames most like the probe, for instance at a similar distance
+    from the camera, rather than a median that no frame matches). A probe without measurements
+    gets `missing` (0.0: no information; NaN: left out of its unit, --rule tnorm); a candidate
+    without measured gallery frames gets the probe's lowest score."""
     import warnings
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        proto = np.stack([np.nanmedian(M[grows[gsub == c]], axis=0) for c in cands])
     P = M[prows]
-    S = -np.sqrt(((P[:, None, :] - proto[None, :, :]) ** 2).sum(2))
-    no_proto = ~np.isfinite(proto).all(1)
+    if k:
+        S, no_proto = np.full((len(prows), len(cands)), np.nan), np.ones(len(cands), bool)
+        for j, c in enumerate(cands):
+            G = M[grows[gsub == c]]
+            G = G[np.isfinite(G).all(1)]
+            if len(G):
+                D = np.sqrt(np.maximum((P ** 2).sum(1)[:, None] + (G ** 2).sum(1)[None] - 2 * P @ G.T, 0))
+                kk = min(k, len(G))
+                S[:, j], no_proto[j] = -np.partition(D, kk - 1, axis=1)[:, :kk].mean(1), False
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            proto = np.stack([np.nanmedian(M[grows[gsub == c]], axis=0) for c in cands])
+        S = -np.sqrt(((P[:, None, :] - proto[None, :, :]) ** 2).sum(2))
+        no_proto = ~np.isfinite(proto).all(1)
     if no_proto.any() and (~no_proto).any():
         S[:, no_proto] = S[:, ~no_proto].min(1, keepdims=True)
     S[~np.isfinite(S).all(1)] = missing
@@ -926,13 +941,16 @@ def unit_scores(e, gseq, pseq, a, ex, enrolled=None):
     mats = [S]
     if ex is not None and ex.M is not None and (a.measure or a.measure_only):
         miss = np.nan if tn else 0.0
+        k = NEAREST_K if getattr(a, "measure_match", "median") == "nearest" else None
+        if k and a.measure_on == "clip":
+            sys.exit("error: --measure-match nearest takes --measure-on all or full-body")
         if a.measure_on == "clip":   # the twelve with the whole body in view, the crown bands where only the feet
             S2 = np.where(ex.full_body[pr][:, None],   # are cut, one call over every candidate: the same columns
                           clip_scores(ex.M12, grows, gsub, pr, cands, miss),
                           clip_scores(ex.MC, grows, gsub, pr, cands, miss))   # crown cut: missing
         else:
             gm = ex.full_body[grows] if a.measure_on == "full-body" else np.ones(len(grows), bool)
-            S2 = measure_scores(ex.M, grows[gm], gsub[gm], pr, cands, miss)
+            S2 = measure_scores(ex.M, grows[gm], gsub[gm], pr, cands, miss, k)
             if a.measure_on == "full-body":
                 S2[~ex.full_body[pr]] = miss     # a probe frame cut by the image edge: no information
         if tn:
@@ -1000,7 +1018,8 @@ def best_constant(subj):
 def setting(a):
     on = ({"full-body": "_on-fullbody", "clip": "_on-clip"}.get(a.measure_on, "")
           if a.measure or a.measure_only else "")
-    return f"{a.unit}{'_fullbody' if a.full_body else ''}{'_measure' if a.measure else ''}{on}"
+    near = "_nearest" if (a.measure or a.measure_only) and getattr(a, "measure_match", "median") == "nearest" else ""
+    return f"{a.unit}{'_fullbody' if a.full_body else ''}{'_measure' if a.measure else ''}{on}{near}"
 
 
 def nets(a):
@@ -1118,7 +1137,8 @@ def paired(c, d):
 
 
 def cmd_table(a):
-    ex, cells, rows, per = extra_for(a), cells_main(a), [], {}
+    ex, cells, rows, per, base = extra_for(a), cells_main(a), [], {}, {}
+    nearest = (a.measure or a.measure_only) and a.measure_match == "nearest"
     for (mod, cond, how), files in sorted(cells.items()):
         for name, (gseq, pseq) in PROTOCOLS.items():
             parts, r5, rr, subj = [], [], [], None
@@ -1132,6 +1152,10 @@ def cmd_table(a):
                              lo=lo, hi=hi, rank5=float(np.mean(r5)), mrr=float(np.mean(rr)),
                              chance=1 / 28, best_constant=best_constant(subj)))
             per[(mod, cond, how, name)] = dict(zip(sorted(files), parts))
+            if nearest:                  # the same windows with the median prototype, for the paired contrast
+                med = argparse.Namespace(**dict(vars(a), measure_match="median"))
+                base[(mod, cond, how, name)] = {s: ((r == 1).astype(float), su) for s in sorted(files)
+                                                for r, su, _ in [match(load_emb(files[s]), gseq, pseq, med, ex)]}
     print(f"setting: {setting(a)}{' (measurements only)' if a.measure_only else ''}")
     print(f"{'modality':8s} {'input':14s} {'network':22s} {'protocol':14s} units  rank-1 [95% interval]  rank-5   MRR")
     for r in rows:
@@ -1159,9 +1183,16 @@ def cmd_table(a):
                                 diff=diff, lo=lo, hi=hi, per_seed=each))
             print(f"{what}, {mod}, {cond}, {name}: {100 * diff:+.1f} [{100 * lo:+.1f}, "
                   f"{100 * hi:+.1f}]  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
+    near = []                                    # nearest minus median, paired on identical windows and seeds
+    for key, c in sorted(base.items()):
+        diff, lo, hi, each, seeds = paired(per[key], c)
+        near.append(dict(modality=key[0], input=key[1], network=key[2], protocol=key[3], seeds=seeds,
+                         diff=diff, lo=lo, hi=hi, per_seed=each))
+        print(f"nearest minus median, {' '.join(key)}: {100 * diff:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}]"
+              f"  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
     write_result(a.out, f"table_{tag_E(a)}_{setting(a)}{'_only' if a.measure_only else ''}",
                  dict(E=a.E, E_siamese=a.E_siamese, setting=setting(a), measure_only=a.measure_only, rows=rows,
-                      colour_minus_depth=contrasts, pair_minus_triplet=against))
+                      colour_minus_depth=contrasts, pair_minus_triplet=against, nearest_minus_median=near))
 
 
 def person_rates(parts):
@@ -2203,6 +2234,9 @@ def main(argv=None):
         p.add_argument("--measure-on", choices=("all", "full-body", "clip"), default="all",
                        help="full-body: the measurements only from frames with the whole body in view (gallery "
                             "and probes); the other probe frames keep the network's score alone. clip: " + CLIP_SENTENCE)
+        p.add_argument("--measure-match", choices=("median", "nearest"), default="median",
+                       help="nearest: each probe frame against the mean distance to a candidate's NEAREST_K "
+                            "closest enrolment frames instead of their median")
         if name == "folds":
             p.add_argument("--gallery7", action="store_true", help="only the fold's 7 test people in the gallery")
         if name == "reject":

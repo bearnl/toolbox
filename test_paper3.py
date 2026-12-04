@@ -403,7 +403,20 @@ def main():
         check("adding the measurements raises the trained depth network across sessions",
               {(r["modality"], r["input"], r["network"], r["protocol"]): r["rank1"] for r in m["rows"]}[k]
               > {(r["modality"], r["input"], r["network"], r["protocol"]): r["rank1"] for r in t["rows"]}[k])
+        for extra in ([], ["--measure-only"]):
+            paper3.main(["table", "--out", out, "--E", "2", "--prep", prep, "--measure" if not extra else extra[0],
+                         "--measure-on", "full-body", "--measure-match", "nearest", "--unit", "window", "--full-body"])
+        nm = latest("table_E2_window_fullbody_measure_on-fullbody_nearest")
+        no = latest("table_E2_window_fullbody_on-fullbody_nearest_only")
         ex = paper3.Extra(prep, True)
+        g = np.array([0, 0, 0, 1, 1]); G = np.array([[0.0, 0], [1, 0], [5, 0], [2, 0], [9, 9]])
+        Sk = paper3.measure_scores(G, np.arange(5), g, np.array([0]), np.array([0, 1]), k=2)
+        check("--measure-match nearest: mean distance to the k nearest enrolment frames (0 and 1 for candidate "
+              "0, 2 and 12.73 for candidate 1); same rows as the median table, a nearest-minus-median contrast "
+              "per cell and protocol; measurements alone still above 50% across sessions",
+              np.allclose(Sk, [[-0.5, -(2 + np.hypot(9, 9)) / 2]])
+              and len(nm["rows"]) == len(no["rows"]) > 0 and len(nm["nearest_minus_median"]) == len(nm["rows"])
+              and all(r["rank1"] > 0.5 for r in no["rows"] if r["protocol"] == "cross"))
         o_net = argparse.Namespace(unit="frame", full_body=False, measure=False, measure_only=False, measure_on="all")
         o_fb = argparse.Namespace(unit="frame", full_body=False, measure=True, measure_only=False, measure_on="full-body")
         Sn, _, _, prow = paper3.unit_scores(e, "Training", "Testing/Walking", o_net, ex)
