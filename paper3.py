@@ -80,13 +80,15 @@ On Nibi, from ~/projects/def-czarnuch/chenzz/toolbox:
     python paper3.py pairs --out $SCRATCH/paper3/runs --E <E> --E-siamese <S>  # random pairs
     python paper3.py pairs --out $SCRATCH/paper3/runs --E <E> --folds          # ... fold networks
     python paper3.py winpairs --out <folder> --E <E> --prep $SCRATCH/hiride2/prep  # window against window
+    python paper3.py winpairs --out $SCRATCH/paper3/runs --E <E> --prep $SCRATCH/hiride2/prep \
+        --partners casia-only,casia-joint [--folds]  # depth + measurements + a silhouette network
     python paper3.py view --out $SCRATCH/paper3/runs --prep <prep> --E <E>     # view-matched prototypes
 CASIA-B pretraining (depth, normalised silhouette): first, once, on the login node,
     python paper3.py casia --zip ~/nearline/def-czarnuch/chenzz/rawdata/casia_b/GaitDatasetB-silh.zip \
         --out $SCRATCH/paper3/runs
-then the runs of group casia, then those of casiaft (and scratch, then scratchft); table and
-pairs score casia, casia-only and the scratch networks against triplet, and scratch-casia and
-scratch-casia-only also against scratch.
+then the runs of group casia, then those of casiaft (and scratch, then scratchft; joint needs
+only the file); table and pairs score casia, casia-only, casia-joint and the scratch networks
+against triplet, and scratch-casia and scratch-casia-only also against scratch.
 Without --E-siamese only the triplet networks are scored; with it every other network is
 scored at S and compared with the triplet network. table, folds and reject also take
 --prep $SCRATCH/hiride2/prep with:
@@ -186,10 +188,14 @@ their own):
                 and SCRATCH_CASIA_E (the network scratch-casia-only); and the main runs (scratch)
     scratchft 5 the main runs of that CNN, each starting from the CASIA-B network from scratch
                 of its seed after SCRATCH_CASIA_E epochs (the network scratch-casia)
-Every trained run but the CASIA-B pretraining (CASIA_E epochs, checkpoints 1 to CASIA_E, its
-network casia-only scored at CASIA_E; from scratch SCRATCH_CASIA_E epochs, scratch-casia-only
-scored at SCRATCH_CASIA_E) trains 20 epochs and keeps weights and embeddings after 5, 10, 15
-and 20;
+    joint    5  CASIA-B's 124 people and the 22 together, triplet, normalised silhouette, from
+                ImageNet, seeds 0 to 4 (the network casia-joint): every batch draws its 8 people
+                from all of them alike (no order, so nothing learnt from one set is trained away
+                by the other), CASIA-B's frames as casia_set; an epoch is all their frames // 32
+                steps; CASIA_E epochs with weights and embeddings of the 28 after each
+Every trained run but the CASIA-B ones (CASIA_E epochs, checkpoints 1 to CASIA_E, casia-only and
+casia-joint scored at CASIA_E; from scratch SCRATCH_CASIA_E epochs, scratch-casia-only scored at
+SCRATCH_CASIA_E) trains 20 epochs and keeps weights and embeddings after 5, 10, 15 and 20;
 a Siamese run stores its head with every embedding file. A run whose last file exists is
 skipped; nothing is overwritten.
 """
@@ -231,7 +237,8 @@ MANIP = {"depth": ("person", "bg_hole", "bg_plate", "person_centred", "silhouett
                    "interior_only"),
          "rgb": ("person", "bg_hole", "bg_plate", "person_centred", "interior_only")}
 ALL_INPUTS = INPUTS + MANIP["depth"]
-PRE_NETS = ("casia", "casia-only")  # CASIA-B pretraining, then the 22 (casia); pretraining alone (casia-only)
+PRE_NETS = ("casia", "casia-only", "casia-joint")  # CASIA-B pretraining, then the 22 (casia); pretraining
+                                   # alone (casia-only); CASIA-B's people and the 22 in the same batches (casia-joint)
 CASIA_FILE = "casia_b.npz"         # CASIA-B's silhouettes in one file, in --out (paper3.py casia)
 CASIA_VIEWS = ("000", "018", "036", "054", "126", "144", "162", "180")   # not the side views 072-108,
                                    # which BIWI rarely shows; both ends of the circle, so front or back does not matter
@@ -311,7 +318,7 @@ def pilot_split(man, keep, subj):
 def training_people(man, keep, a):
     """{person: [rows of one session] or [rows of session 1, rows of session 2]}."""
     train22, test28 = people(man)
-    if a.kind in ("main", "pilot"):
+    if a.kind in ("main", "pilot", "joint"):
         held = set(val_folds(train22)[a.fold]) if a.kind == "pilot" else set()
         return {s: [rows_of(man, keep, s, SEQ_A)] for s in train22 if s not in held}
     held = set(test_folds(test28)[a.fold])
@@ -343,7 +350,7 @@ def eval_rows(man, keep, a):
             rows += [g, p]
             role += ["g"] * len(g) + ["p"] * len(p)
         return np.concatenate(rows), np.array(role)
-    if a.kind in ("main", "casia"):
+    if a.kind in ("main", "casia", "joint"):
         r = np.where(keep & np.isin(man["subject"], test28))[0]
     else:
         held = test_folds(test28)[a.fold]
@@ -491,11 +498,14 @@ def embed(fn, X, bs=64):
 
 
 def run_tag(a):
-    kind = {"main": "main", "casia": "main", "pilot": f"pilot{a.fold}", "fold": f"fold{a.fold}_{a.arm}"}[a.kind]
+    kind = {"main": "main", "casia": "main", "joint": "main", "pilot": f"pilot{a.fold}",
+            "fold": f"fold{a.fold}_{a.arm}"}[a.kind]
     if not a.epochs:
         how = f"{a.init}-untrained"
     elif a.kind == "casia":
         how = PRE_NETS[1] if a.init == "imagenet" else SCRATCH_NETS[2]
+    elif a.kind == "joint":
+        how = PRE_NETS[2]
     else:
         how = a.init if a.net == "triplet" else f"{a.init}-{a.net}"
     cond = a.condition + ("-rgbmask" if a.mask_source == "rgbseg" else "")
@@ -675,12 +685,11 @@ def train(a):
     print(f"[eval] {tag}: {len(erows)} frames to embed, loaded in {time.time() - t0:.0f} s", flush=True)
 
     size = next(iter(shards[0].values())).shape[1]
-    if a.kind == "casia":                        # CASIA-B's people instead of the 22
-        X, pos = casia_set(a, size)
-        who = sorted(pos)
-    else:
-        tp = training_people(man, keep, a) if a.epochs else {}
-        who = sorted(tp)
+    X, pos = casia_set(a, size) if a.kind in ("casia", "joint") else (None, {})   # CASIA-B's people
+    if a.kind == "joint":                        # named apart from BIWI's people, whose ids they share
+        pos = {f"casia-{s}": v for s, v in pos.items()}
+    tp = training_people(man, keep, a) if a.kind != "casia" and a.epochs else {}
+    who = sorted(pos) + sorted(tp)
     labels = {s: i for i, s in enumerate(who)}
     ch = 3 if a.modality == "rgb" else 1
     model, head, backbone = build(ch, size, len(labels), pretrained=(a.init == "imagenet"), net=a.net,
@@ -695,11 +704,12 @@ def train(a):
         print(f"[done] {tag}: {len(erows)} frames embedded without training")
         return
 
-    if a.kind != "casia":
-        trows = np.concatenate([r for s in who for r in tp[s]])
-        X = load_images(shards, plates, man, trows, a, dtype=np.float16)
-        pos, at = {}, 0                          # per person, the positions of each session in X
-        for s in who:
+    if tp:                                       # BIWI's training people, after CASIA-B's in joint
+        trows = np.concatenate([r for s in sorted(tp) for r in tp[s]])
+        Xb = load_images(shards, plates, man, trows, a, dtype=np.float16)
+        at = 0 if X is None else len(X)          # per person, the positions of each session in X
+        X = Xb if X is None else np.concatenate([X, Xb])
+        for s in sorted(tp):
             pos[s] = []
             for r in tp[s]:
                 pos[s].append(np.arange(at, at + len(r)))
@@ -1194,8 +1204,8 @@ def nets(a):
 def epoch_of(a, how):
     """The checkpoint scored for a trained network (None for one of the others without
     --E-siamese)."""
-    return {NET: a.E, PRE_NETS[0]: a.E, PRE_NETS[1]: CASIA_E, SCRATCH_NETS[0]: a.E, SCRATCH_NETS[1]: a.E,
-            SCRATCH_NETS[2]: SCRATCH_CASIA_E}.get(how, a.E_siamese)
+    return {NET: a.E, PRE_NETS[0]: a.E, PRE_NETS[1]: CASIA_E, PRE_NETS[2]: CASIA_E, SCRATCH_NETS[0]: a.E,
+            SCRATCH_NETS[1]: a.E, SCRATCH_NETS[2]: SCRATCH_CASIA_E}.get(how, a.E_siamese)
 
 
 def against_of(how, a):
@@ -2086,12 +2096,20 @@ def pair_weights(ex, two28):
             for f in range(len(folds)) for g in range(f, len(folds))}
 
 
-def measure_pair_two_day(A, B, fg, fp, W):
-    """measure_pair_scores with each pair's weights learnt without the pair's two folds."""
-    S = np.full((len(A), len(B)), np.nan)
-    for k, sel in fold_pairs(fg, fp).items():
-        S[sel] = measure_pair_scores(A, B, W[k])[sel]
-    return S
+def measure_two_day_z(A, B, fg, fp, imp, W):
+    """measure_pair_scores with each pair's weights learnt without the pair's two folds (W from
+    pair_weights), standardised as znorm_by_others: by the different-person pairs (imp) whose two
+    people both lie outside the pair's two folds, those reference pairs scored with the pair's
+    own weights, so nothing of the pair's two folds sets its weights or its reference. A pair not
+    scored (NaN) gets 0."""
+    Z = np.zeros(imp.shape)
+    for (f, g), sel in fold_pairs(fg, fp).items():
+        S = measure_pair_scores(A, B, W[(f, g)])
+        out = ~np.isin(fg, [f, g])[:, None] & ~np.isin(fp, [f, g])[None, :]
+        ref = S[imp & out & np.isfinite(S)]
+        Z[sel] = (S[sel] - ref.mean()) / max(float(ref.std()), 1e-12)
+    Z[~np.isfinite(Z)] = 0.0
+    return Z
 
 
 def znorm_by_others(S, fg, fp, imp):
@@ -2121,14 +2139,18 @@ def cmd_winpairs(a):
     (window_codes); minus the distance between their median measurements, with equal weights or
     with two-day weights learnt from the people outside the pair's two folds (pair_weights); each
     standardised by the different-person pairs of the people outside the pair's two folds
-    (znorm_by_others), and summed for network + measurements. Nothing is fitted on a pair's own
-    people. Reported per cell, protocol and scoring: AUROC with a 95% interval resampling people
-    and seeds (boot_auroc, N_WIN_BOOT), the equal error rate, and the share of same-person pairs
-    accepted at 1% and 10% false accepts; paired AUROC contrasts on identical pairs and draws:
-    measurements added, two-day weights against equal, and each network against triplet. --window
-    sets the frames per window; --folds scores the fold networks (winpairs_folds)."""
+    (znorm_by_others; the two-day measurements by measure_two_day_z, whose reference pairs are
+    scored with the pair's own weights), and summed for network + measurements. Nothing is fitted
+    on a pair's own people. Reported per cell, protocol and scoring: AUROC with a 95% interval
+    resampling people and seeds (boot_auroc, N_WIN_BOOT), the equal error rate, and the share of
+    same-person pairs accepted at 1% and 10% false accepts; paired AUROC contrasts on identical
+    pairs and draws: measurements added, two-day weights against equal, and each network against
+    triplet. --window sets the frames per window; --folds scores the fold networks
+    (winpairs_folds); --partners adds silhouette networks to the depth network (winpairs_partners)."""
     ex = Extra(a.prep, True)
     n = a.window or WINDOW
+    if a.partners:
+        return winpairs_partners(a, ex, n)
     if a.folds:
         return winpairs_folds(a, ex, n)
     cells = {k: v for k, v in cells_main(a).items() if k[2] in nets(a)}
@@ -2152,7 +2174,7 @@ def cmd_winpairs(a):
                 z = lambda S: znorm_by_others(S, fg, fp, ~same)
                 zn = z(window_codes(e["feats"], gb) @ window_codes(e["feats"], pb).T)
                 ze = z(measure_pair_scores(Ag, Ap, np.ones(ex.M.shape[1])))
-                zt = z(measure_pair_two_day(Ag, Ap, fg, fp, cache[tuple(two28)]))
+                zt = measure_two_day_z(Ag, Ap, fg, fp, ~same, cache[tuple(two28)])
                 I, J = np.broadcast_arrays(np.searchsorted(people, gs)[:, None], np.searchsorted(people, ps)[None, :])
                 sizes = dict(gallery_windows=len(gb), probe_windows=len(pb), same_pairs=int(same.sum()),
                              different_pairs=int((~same).sum()), people=len(people))
@@ -2267,6 +2289,141 @@ def winpairs_folds(a, ex, n):
               f"[{c['lo']:+.3f}, {c['hi']:+.3f}]")
     write_result(a.out, f"winpairs_{tag_E(a)}_w{n}_folds", dict(E=a.E, window=n, folds=True, rows=rows,
                                                                  contrasts=contrasts))
+
+
+def codes_on(e, blocks, ref):
+    """Window codes of network e for windows cut on ref's frames (blocks index ref's rows); e may
+    embed other frames than ref, so its rows are matched."""
+    if np.array_equal(e["rows"], ref["rows"]):
+        return window_codes(e["feats"], blocks)
+    at = {r: i for i, r in enumerate(e["rows"].tolist())}
+    return window_codes(e["feats"], [np.array([at[r] for r in ref["rows"][b].tolist()]) for b in blocks])
+
+
+def label_free(X):
+    """X standardised by the mean and SD of all its pairs (no labels used); 0 where not scored."""
+    Z = (X - np.nanmean(X)) / max(float(np.nanstd(X)), 1e-12)
+    Z[~np.isfinite(Z)] = 0.0
+    return Z
+
+
+def winpairs_partners(a, ex, n):
+    """winpairs --partners: the depth network (normalised person, triplet at --E) + the two-day
+    measurements + one silhouette network as partner (each network of --partners at its own
+    checkpoint, epoch_of), seed with seed, on the seeds that the depth network and every partner
+    have; and the same with each network's seeds averaged (an ensemble: the mean of the seeds'
+    cosines, one seed set). On all 28 as winpairs: each cosine standardised by znorm_by_others, the
+    measurements by measure_two_day_z. With --folds, the main network (arm main) and the fold
+    networks of each arm whose 4 fold networks exist for those seeds, each on its own fold's 7
+    people (the main network on each fold's 7 in turn), every score standardised by all the pairs of
+    that fold (label_free: no other people's pairs share a fold network's scale) and the
+    measurements weighted by that fold's two-day weights (learnt from the other 21); AUROC, EER and
+    the accepted shares are averaged over the 4 folds, then the seeds. Paired AUROC contrasts on
+    identical pairs and draws: each partner added, each partner minus the first, and with --folds
+    each arm minus arm main."""
+    partners = a.partners.split(",")
+    depth = lambda s: os.path.join(a.out, f"emb_main_depth_scale_removed_{NET}_s{s}_e{a.E}.npz")
+    sil = lambda p, s: os.path.join(a.out, f"emb_main_depth_sil_scaled_{p}_s{s}_e{epoch_of(a, p)}.npz")
+    fold = lambda arm, k, s: os.path.join(a.out, f"emb_fold{k}_{arm}_depth_scale_removed_{NET}_s{s}_e{a.E}.npz")
+    seeds = [s for s in range(10) if os.path.exists(depth(s)) and all(os.path.exists(sil(p, s)) for p in partners)]
+    if not seeds:
+        sys.exit(f"error: no seed has the depth network at --E and every partner in {a.out}")
+    cache = {}
+
+    def ld(path):
+        if path not in cache:
+            cache[path] = load_emb(path)
+        return cache[path]
+    e0 = ld(depth(seeds[0]))
+    two28 = sorted(set(e0["subject"][e0["seq"] != SEQ_A].tolist()))
+    people, folds, W = np.array(two28), test_folds(two28), pair_weights(ex, two28)
+    fold_of = {s: f for f, h in enumerate(folds) for s in h}
+    arms = (["main"] + [arm for arm in FOLD_ARMS if all(os.path.exists(fold(arm, k, s)) for k in range(4)
+                                                       for s in seeds)]) if a.folds else ["all 28"]
+    scorings = [("depth", False, None), ("depth + measurements", True, None)] + \
+               [(f"depth + measurements + {p}", True, p) for p in partners]
+
+    def tup(S, gs, ps):
+        same = gs[:, None] == ps[None, :]
+        I, J = np.broadcast_arrays(np.searchsorted(people, gs)[:, None], np.searchsorted(people, ps)[None, :])
+        return S[same], I[same], S[~same], np.stack([I[~same], J[~same]], 1)
+
+    rows, reps_of = [], {}
+    for name, (gseq, pseq) in PROTOCOLS.items():
+        for arm in arms:
+            units = []           # per seed, per unit (all 28, or each fold): windows, scale, cosines, measurements
+            for s in seeds:
+                us = []
+                for k in (range(4) if a.folds else [None]):
+                    e = ld(depth(s)) if arm in ("main", "all 28") else ld(fold(arm, k, s))
+                    who = two28 if k is None else folds[k]
+                    if arm not in ("main", "all 28") and sorted(set(e["subject"][e["seq"] != SEQ_A].tolist())) != sorted(who):
+                        sys.exit(f"error: {fold(arm, k, s)} is not the network of fold {k}'s people")
+                    ok = ex.full_body[e["rows"]]
+                    gs, gb = window_blocks(e, ok, gseq, who, n)
+                    ps, pb = window_blocks(e, ok, pseq, who, n)
+                    Ag, Ap = window_measures(ex.M, e["rows"], gb), window_measures(ex.M, e["rows"], pb)
+                    if k is None:
+                        fg, fp = np.array([fold_of[x] for x in gs]), np.array([fold_of[x] for x in ps])
+                        imp = gs[:, None] != ps[None, :]
+                        std = lambda X, fg=fg, fp=fp, imp=imp: znorm_by_others(X, fg, fp, imp)
+                        zm = measure_two_day_z(Ag, Ap, fg, fp, imp, W)
+                    else:
+                        std, zm = label_free, label_free(measure_pair_scores(Ag, Ap, W[(k, k)]))
+                    C = {p: codes_on(ld(sil(p, s)), gb, e) @ codes_on(ld(sil(p, s)), pb, e).T for p in partners}
+                    us.append((gs, ps, std, window_codes(e["feats"], gb) @ window_codes(e["feats"], pb).T, C, zm))
+                if units and not all(np.array_equal(u[0], v[0]) and np.array_equal(u[1], v[1])
+                                     for u, v in zip(us, units[0])):
+                    sys.exit(f"error: the seeds of arm {arm} cut different windows, so they cannot be averaged")
+                units.append(us)
+            avg = [(gs, ps, std, np.mean([us[i][3] for us in units], 0),       # each unit, the seeds averaged
+                    {p: np.mean([us[i][4][p] for us in units], 0) for p in partners}, zm)
+                   for i, (gs, ps, std, _, _, zm) in enumerate(units[0])]
+            for label, meas, p in scorings:
+                comb = lambda gs, ps, std, X, C, zm: tup(std(X) + (zm if meas else 0) + (std(C[p]) if p else 0), gs, ps)
+                for key, per in ((label, [[comb(*u) for u in us] for us in units]),
+                                 (f"seeds averaged: {label}", [[comb(*u) for u in avg]])):
+                    if key.startswith("seeds averaged") and not meas:
+                        continue
+                    pts = [np.mean([(auroc(t[0], t[2]), eer(t[0], t[2]), *(tar_at(t[0], t[2], f) for f in FARS))
+                                    for t in nw], 0) for nw in per]
+                    reps = boot_auroc(per, len(people), N_WIN_BOOT)
+                    reps_of[(arm, name, key)] = reps
+                    m = np.mean(pts, 0)
+                    rows.append(dict(arm=arm, protocol=name, scoring=key, seeds=seeds, people=len(people),
+                                     auroc=float(m[0]), lo=float(np.percentile(reps, 2.5)),
+                                     hi=float(np.percentile(reps, 97.5)), auroc_per_seed=[float(x[0]) for x in pts],
+                                     eer=float(m[1]), **{f"tar_far{round(100 * f)}": float(v) for f, v in zip(FARS, m[2:])}))
+    auc = {(r["arm"], r["protocol"], r["scoring"]): r["auroc"] for r in rows}
+    contrasts = []
+    for (arm, name, key), reps in reps_of.items():
+        pre = "seeds averaged: " if key.startswith("seeds averaged") else ""
+        against = []
+        for i, p in enumerate(partners):
+            if key.endswith(f" + {p}"):
+                against.append((f"{p} added", (arm, name, f"{pre}depth + measurements")))
+                if i:
+                    against.append((f"{p} minus {partners[0]}", (arm, name, key[:-len(p)] + partners[0])))
+        if arm not in ("main", "all 28"):
+            against.append((f"arm {arm} minus arm main", ("main", name, key)))
+        for what, other in against:
+            d = reps - reps_of[other]
+            contrasts.append(dict(contrast=what, arm=arm, protocol=name, scoring=key, against=list(other),
+                                  diff=auc[(arm, name, key)] - auc[other],
+                                  lo=float(np.nanpercentile(d, 2.5)), hi=float(np.nanpercentile(d, 97.5))))
+    print(f"window against window: {n} consecutive full-body frames on each side, the depth network + the two-day "
+          f"measurements + a silhouette network ({', '.join(partners)}), seeds {seeds}; "
+          + ("each fold's own 7 people, every score standardised by all the pairs of its fold" if a.folds
+             else "all 28, standardised as winpairs"))
+    for r in rows:
+        print(f"{r['arm']:6s} {r['protocol']:13s} {r['scoring']:62s} AUROC {r['auroc']:.3f} [{r['lo']:.3f}, "
+              f"{r['hi']:.3f}]  EER {100 * r['eer']:5.1f}%  accepted at 1% / 10% false accepts "
+              f"{100 * r['tar_far1']:5.1f}% / {100 * r['tar_far10']:5.1f}%")
+    for c in contrasts:
+        print(f"{c['contrast']}, AUROC, arm {c['arm']}, {c['protocol']}, {c['scoring']}: {c['diff']:+.3f} "
+              f"[{c['lo']:+.3f}, {c['hi']:+.3f}]")
+    write_result(a.out, f"winpairs_{tag_E(a)}_w{n}_partners" + ("_folds" if a.folds else ""),
+                 dict(E=a.E, window=n, partners=partners, folds=a.folds, seeds=seeds, rows=rows, contrasts=contrasts))
 
 
 # ----------------------------------------------------------------------------- view
@@ -2458,6 +2615,10 @@ def run_lines(group, net):
         L = [f"--kind casia --modality depth --condition sil_scaled --seed {s} --init imagenet --epochs {CASIA_E} "
              f"--ckpts {ck}" for s in range(5)]
         L += ["--kind main --modality depth --condition sil_scaled --seed 0 --epochs 0"]
+    elif group == "joint":       # CASIA-B's people and the 22 together, every batch drawn from all of them alike
+        ck = ",".join(str(e) for e in range(1, CASIA_E + 1))
+        L = [f"--kind joint --modality depth --condition sil_scaled --seed {s} --init imagenet --epochs {CASIA_E} "
+             f"--ckpts {ck}" for s in range(5)]
     elif group == "casiaft":     # the 22 as the main runs, starting from the CASIA-B network of the same seed
         L = [f"--kind main --modality depth --condition sil_scaled --seed {s} --init casia" for s in range(5)]
     elif group == "scratch":     # paper 2's CNN from scratch: CASIA-B pretraining; and on the 22 alone
@@ -2473,7 +2634,7 @@ def run_lines(group, net):
               for m in MODALITIES for c in INPUTS for s in range(5)]
         L += [f"--kind main --modality {m} --condition {c} --seed 0 --epochs 0"
               for m in MODALITIES for c in INPUTS]
-    if group in ("casia", "casiaft", "scratch", "scratchft") and net != "triplet":
+    if group in ("casia", "casiaft", "scratch", "scratchft", "joint") and net != "triplet":
         return []                # the CASIA-B runs are triplet runs
     return [f"{l} --net {net}" for l in L if net == "triplet" or "--epochs 0" not in l]
 
@@ -2596,14 +2757,15 @@ def main(argv=None):
     r = sub.add_parser("runs", help="print a run list")
     r.add_argument("group", nargs="?", default="all",
                    choices=("all", "inputs", "folds", "folds43", "rgbmask", "cohort", "cohortdepth", "depth",
-                            "casia", "casiaft", "scratch", "scratchft"))
+                            "casia", "casiaft", "scratch", "scratchft", "joint"))
     r.add_argument("--net", choices=("triplet",) + OTHER_NETS, required=True)
     t = sub.add_parser("train", help="one run")
     t.add_argument("--prep", required=True)
     t.add_argument("--out", required=True)
     t.add_argument("--net", choices=("triplet",) + OTHER_NETS, required=True)
-    t.add_argument("--kind", choices=("pilot", "main", "fold", "casia"), required=True,
-                   help="casia: train on CASIA-B's people (paper3.py casia first), embed the 28 as main")
+    t.add_argument("--kind", choices=("pilot", "main", "fold", "casia", "joint"), required=True,
+                   help="casia: train on CASIA-B's people (paper3.py casia first), embed the 28 as main; joint: "
+                        "CASIA-B's people and the 22 together, every batch drawn from all of them alike")
     t.add_argument("--fold", type=int, default=0, choices=(0, 1, 2, 3, 4))
     t.add_argument("--arm", choices=("one", "two", "two22"), default="one")
     t.add_argument("--modality", choices=MODALITIES, required=True)
@@ -2698,6 +2860,8 @@ def main(argv=None):
     p.add_argument("--prep", required=True, help="the full-body frames and the body measurements")
     p.add_argument("--window", type=int, help="frames per window (default WINDOW)")
     p.add_argument("--folds", action="store_true", help="the fold networks of arms one, two and two22")
+    p.add_argument("--partners", help="comma-separated silhouette networks (e.g. casia-only,casia-joint), each "
+                                      "added to the depth network + the two-day measurements (winpairs_partners)")
     a = ap.parse_args(argv)
     if a.cmd == "runs":
         print("\n".join(run_lines(a.group, a.net)))
@@ -2710,16 +2874,18 @@ def main(argv=None):
             sys.exit("error: --mask-source rgbseg is for colour inputs that use the person mask")
         if a.net != "triplet" and not a.epochs:
             sys.exit("error: an untrained network has no loss of its own; the untrained runs use --net triplet")
-        from_casia = a.init in ("casia", "scratch-casia")
-        if (a.kind == "casia" or from_casia) and (a.modality, a.condition, a.net, a.mask_source) != (
+        from_casia, with_casia = a.init in ("casia", "scratch-casia"), a.kind in ("casia", "joint")
+        if (with_casia or from_casia) and (a.modality, a.condition, a.net, a.mask_source) != (
                 "depth", "sil_scaled", "triplet", "user"):
             sys.exit("error: the CASIA-B runs are --modality depth --condition sil_scaled --net triplet")
-        if (from_casia and a.kind != "main") or ((a.kind == "casia" or from_casia) and not a.epochs):
+        if (from_casia and a.kind != "main") or ((with_casia or from_casia) and not a.epochs):
             sys.exit("error: CASIA-B pretraining is --kind casia and trains; --init casia and scratch-casia are "
                      "for trained --kind main runs")
         if a.kind == "casia" and a.init not in ("imagenet", "scratch"):
             sys.exit("error: CASIA-B pretraining starts from ImageNet (--init imagenet) or from scratch "
                      "(--init scratch)")
+        if a.kind == "joint" and a.init != "imagenet":
+            sys.exit("error: the joint training of CASIA-B's people and the 22 starts from ImageNet (--init imagenet)")
         train(a)
     else:
         nw, npj = getattr(a, "net_weights", "equal") == "two-day", getattr(a, "net_project", "none") == "two-day"

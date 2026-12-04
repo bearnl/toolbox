@@ -523,6 +523,19 @@ def main():
               "(its reference never holds fold 0) and moves the fold-2-3 pairs (whose reference does); every cell "
               "has 4 protocols x 5 scorings, AUROC inside [0, 1], more accepted at 10% than at 1% false accepts, "
               "and 'measurements added' is the difference of the two rows", all(parts_w.values()))
+        Agw, Apw = paper3.window_measures(ex.M, e["rows"], gbw), paper3.window_measures(ex.M, e["rows"], wb)
+        Zm = paper3.measure_two_day_z(Agw, Apw, fgw, fpw, impw, PW)
+        PW3 = dict(PW)
+        PW3[(2, 3)] = PW[(2, 3)] * (1 + np.arange(len(PW[(2, 3)])))      # other relative weights for folds 2 and 3
+        Zm3 = paper3.measure_two_day_z(Agw, Apw, fgw, fpw, impw, PW3)
+        sel01, k23 = fpw_of[(0, 1)], fpw_of[(2, 3)]
+        S01 = paper3.measure_pair_scores(Agw, Apw, PW[(0, 1)])
+        ref01 = S01[impw & ~np.isin(fgw, [0, 1])[:, None] & ~np.isin(fpw, [0, 1])[None, :] & np.isfinite(S01)]
+        check("two-day measurements, window against window (measure_two_day_z): a fold-0-1 pair is its score with the "
+              "weights learnt without folds 0 and 1, standardised by the different-person pairs of folds 2 and 3 "
+              "scored with those same weights; other weights for folds 2 and 3 move only the fold-2-3 pairs",
+              sel01.any() and np.allclose(Zm[sel01], np.nan_to_num((S01[sel01] - ref01.mean()) / ref01.std()))
+              and np.allclose(Zm3[~k23], Zm[~k23]) and not np.allclose(Zm3[k23], Zm[k23]))
         # network features, toy: b first session (0.6, 0.8) and (0.6, -0.8), normalised mean (1, 0) (not
         # normalised: (0.6, 0)), second (0.6, 0.8) -> (0.16, 0.64); c prototype (0, 1), second (0, 1) and
         # (0.6, 0.8) -> (0.18, 0.02); fold 0 from b and c: (0.17, 0.33) (frames pooled instead: (0.173, 0.227));
@@ -1276,6 +1289,22 @@ def main():
               and tuple(dst.get_layer("cls").kernel.shape) == (paper3.DIM, 22)
               and tuple(src.get_layer("cls").kernel.shape) == (paper3.DIM, 3))
         train(prep, out, paper3.run_lines("casiaft", "triplet")[0])
+        jl = paper3.run_lines("joint", "triplet")
+        train(prep, out, jl[0])
+        log_j = json.load(open(sorted(glob.glob(os.path.join(out, "run_main_depth_sil_scaled_casia-joint_s0_*.json")))[-1]))
+        e_j = paper3.load_emb(os.path.join(out, "emb_main_depth_sil_scaled_casia-joint_s0_e2.npz"))
+        jw = paper3.build(1, S, 3 + 22, pretrained=False, net="triplet")[0]
+        jw.load_weights(os.path.join(out, "w_main_depth_sil_scaled_casia-joint_s0_e2.weights.h5"))
+        check("joint training: CASIA-B's 3 people and the 22 in one classifier of 25 (CASIA-B's ids 001-003, which "
+              "BIWI's people share, kept apart), (96 + 22 x 40) // 32 steps per epoch, CASIA_E epochs, the 28 "
+              "embedded after each like a main run; run list joint 5 (ImageNet start, seeds 0 to 4), triplet only",
+              log_j["steps_per_epoch"] == (96 + 22 * 40) // 32 and len(log_j["epochs"]) == paper3.CASIA_E
+              and tuple(jw.get_layer("cls").kernel.shape) == (paper3.DIM, 25)
+              and np.array_equal(e_j["rows"], e_base["rows"])
+              and os.path.exists(os.path.join(out, "emb_main_depth_sil_scaled_casia-joint_s0_e1.npz"))
+              and len(jl) == 5 and all(l.startswith("--kind joint ") and "--init imagenet" in l and f"--seed {s} " in l
+                                       for s, l in enumerate(jl))
+              and paper3.run_lines("joint", "siamese") == [])
         sc = paper3.run_lines("scratch", "triplet")
         for line in (sc[0], sc[5], paper3.run_lines("scratchft", "triplet")[0]):
             train(prep, out, line)       # CASIA-B from scratch, the 22 from scratch, the 22 after CASIA-B
@@ -1319,7 +1348,8 @@ def main():
                            "(runs scratch)"),
                           ("--kind fold --modality depth --condition sil_scaled --seed 0 --init scratch-casia",
                            "scratch-casia are"),
-                          ("--kind casia --modality depth --condition sil_scaled --seed 0 --init random", "starts from")):
+                          ("--kind casia --modality depth --condition sil_scaled --seed 0 --init random", "starts from"),
+                          ("--kind joint --modality depth --condition sil_scaled --seed 0", "starts from ImageNet")):
             try:
                 train(prep, out, line)
                 refused.append(False)
@@ -1358,6 +1388,82 @@ def main():
               and cm[("depth", "sil_scaled", "scratch")] == {0: emb_of("scratch", 2)}
               and cm[("depth", "sil_scaled", "scratch-casia")] == {0: emb_of("scratch-casia", 2)}
               and paper3.run_lines("scratch", "siamese") == paper3.run_lines("scratchft", "pairbce") == [])
+        parts, nb = ["--partners", "casia-only,casia-joint"], paper3.N_WIN_BOOT
+        paper3.N_WIN_BOOT = 100      # the intervals are only range-checked here
+        paper3.main(["winpairs", "--out", out, "--E", "2", "--prep", prep, "--folds"] + parts)
+        wqf = latest("winpairs_E2_w4_partners_folds")    # seed 0: the fold networks have no other seed
+        for line in (pre[1], jl[1]):                       # a second seed of both partners, for the averaging
+            train(prep, out, line)
+        paper3.main(["winpairs", "--out", out, "--E", "2", "--prep", prep] + parts)
+        wq = latest("winpairs_E2_w4_partners")             # seeds 0 and 1
+        paper3.N_WIN_BOOT = nb
+        q = {(r["arm"], r["protocol"], r["scoring"]): r for r in wq["rows"] + wqf["rows"]}
+        wpc = {(r["protocol"], r["scoring"]): r for r in wp["rows"]
+               if (r["modality"], r["input"], r["network"]) == ("depth", "scale_removed", "random")}
+        at0 = lambda r: r["auroc_per_seed"][r["seeds"].index(0)]
+        single = ["depth", "depth + measurements"] + [f"depth + measurements + {p}" for p in ("casia-only", "casia-joint")]
+        keys = lambda arm: [(arm, pr, sc) for pr in paper3.PROTOCOLS for sc in single + [f"seeds averaged: {x}"
+                                                                                       for x in single[1:]]]
+        emb = lambda n, s: paper3.load_emb(os.path.join(out, f"emb_main_depth_{n}_s{s}_e2.npz"))
+        em = [emb("scale_removed_random", s) for s in (0, 1)]
+        ec = [emb("sil_scaled_casia-only", s) for s in (0, 1)]
+        t28 = sorted(set(em[0]["subject"][em[0]["seq"] != "Training"].tolist()))
+        tf28, PWx = paper3.test_folds(t28), paper3.pair_weights(exf, t28)
+        fo = {x: f for f, h in enumerate(tf28) for x in h}
+        okm = exf.full_body[em[0]["rows"]]
+        hg_s, hg_b = paper3.window_blocks(em[0], okm, "Training", t28)
+        hp_s, hp_b = paper3.window_blocks(em[0], okm, "Testing/Walking", t28)
+        hfg, hfp, him = np.array([fo[x] for x in hg_s]), np.array([fo[x] for x in hp_s]), hg_s[:, None] != hp_s[None, :]
+        hz = lambda X: paper3.znorm_by_others(X, hfg, hfp, him)
+        hcos = lambda E: paper3.codes_on(E, hg_b, em[0]) @ paper3.codes_on(E, hp_b, em[0]).T
+        hzm = paper3.measure_two_day_z(paper3.window_measures(exf.M, em[0]["rows"], hg_b),
+                                       paper3.window_measures(exf.M, em[0]["rows"], hp_b), hfg, hfp, him, PWx)
+        hau = lambda Z, sm: paper3.auroc(Z[sm], Z[~sm])
+        hand_one = hau(hz(hcos(em[0])) + hzm + hz(hcos(ec[0])), ~him)
+        hand_avg = hau(hz((hcos(em[0]) + hcos(em[1])) / 2) + hzm + hz((hcos(ec[0]) + hcos(ec[1])) / 2), ~him)
+        hand_fold = []               # arm one, seed 0, across sessions, + measurements + casia-only, fold by fold
+        for k in range(4):
+            ek = paper3.load_emb(os.path.join(out, f"emb_fold{k}_one_depth_scale_removed_random_s0_e2.npz"))
+            okk = exf.full_body[ek["rows"]]
+            gs_, gb_ = paper3.window_blocks(ek, okk, "Training", tf28[k])
+            ps_, pb_ = paper3.window_blocks(ek, okk, "Testing/Walking", tf28[k])
+            Zk = (paper3.label_free(paper3.window_codes(ek["feats"], gb_) @ paper3.window_codes(ek["feats"], pb_).T)
+                  + paper3.label_free(paper3.measure_pair_scores(paper3.window_measures(exf.M, ek["rows"], gb_),
+                                                                 paper3.window_measures(exf.M, ek["rows"], pb_), PWx[(k, k)]))
+                  + paper3.label_free(paper3.codes_on(ec[0], gb_, ek) @ paper3.codes_on(ec[0], pb_, ek).T))
+            hand_fold.append(hau(Zk, gs_[:, None] == ps_[None, :]))
+        ef0 = paper3.load_emb(os.path.join(out, "emb_fold0_one_depth_scale_removed_random_s0_e2.npz"))
+        gb_f = paper3.window_blocks(ef0, exf.full_body[ef0["rows"]], "Training", tf28[0])[1]
+        gb_m = paper3.window_blocks(em[0], okm, "Training", tf28[0])[1]
+        qc = wq["contrasts"] + wqf["contrasts"]
+        parts_q = dict(
+            seeds=wq["seeds"] == [0, 1] and wqf["seeds"] == [0],
+            rows=sorted(q) == sorted(keys("all 28") + [k for arm in ("main", "one", "two", "two22") for k in keys(arm)]),
+            as_winpairs=all(abs(at0(q[("all 28", pr, "depth")]) - at0(wpc[(pr, "network")])) < 1e-9
+                            and abs(at0(q[("all 28", pr, "depth + measurements")])
+                                    - at0(wpc[(pr, "network + measurements, two-day weights")])) < 1e-9
+                            for pr in paper3.PROTOCOLS),
+            partner_by_hand=abs(at0(q[("all 28", "cross", "depth + measurements + casia-only")]) - hand_one) < 1e-9,
+            averaged_by_hand=abs(q[("all 28", "cross", "seeds averaged: depth + measurements + casia-only")]["auroc"]
+                                 - hand_avg) < 1e-9,
+            folds_by_hand=abs(q[("one", "cross", "depth + measurements + casia-only")]["auroc"]
+                              - np.mean(hand_fold)) < 1e-9,
+            folds_depth_as_winpairs=all(abs(q[("one", r["protocol"], "depth")]["auroc"] - at0(r)) < 1e-9 for r in wf["rows"]
+                                        if r["input"] == "scale_removed, arm one" and r["network"] == "random"),
+            codes_on=np.allclose(paper3.codes_on(em[0], gb_f, ef0), paper3.window_codes(em[0]["feats"], gb_m))
+            and len(gb_f) > 0 and not np.array_equal(ef0["rows"], em[0]["rows"]),
+            contrasts=len(wq["contrasts"]) == 4 * 6 and len(wqf["contrasts"]) == 4 * (6 + 3 * 13)
+            and all(abs(c["diff"] - q[(c["arm"], c["protocol"], c["scoring"])]["auroc"]
+                        + q[tuple(c["against"])]["auroc"]) < 1e-9 for c in qc),
+            ranges=all(0 <= r["lo"] <= r["hi"] <= 1 for r in wq["rows"] + wqf["rows"]))
+        print("winpairs --partners, each part:", parts_q, "by hand:", hand_one, hand_avg, np.mean(hand_fold))
+        check("winpairs --partners: on all 28 (seeds 0 and 1) and with --folds (seed 0; arms main, one, two and two22), "
+              "4 protocols x (depth, + measurements, + each partner, and those with the seeds averaged); depth and depth "
+              "+ measurements are winpairs' network and network + two-day measurements; depth + measurements + "
+              "casia-only across sessions equals the hand sum of the standardised scores, seed 0 and the two seeds' "
+              "cosines averaged, and per fold with every score standardised by its fold's pairs; arm one's depth is "
+              "winpairs --folds'; a partner's codes on a fold network's windows are its codes on the same frames; each "
+              "contrast is the difference of its rows", all(parts_q.values()))
     print("ALL CHECKS HELD" if not FAILS else f"{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)
 
