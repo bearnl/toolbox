@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 import numpy as np
 
@@ -53,8 +54,10 @@ def make_prep(d):
     FC = np.stack([300 + 5 * pid * (k + 1) + r1.normal(0, 5, n) for k in range(len(CROWN))], 1)
     FC[np.arange(n) % 9 == 2, 0] = 0.0                                  # hw_100 not measured
     have = np.arange(n) % 10 != 3                                       # some frames have none
-    np.savez(os.path.join(d, "metric_features.npz"), feats=np.hstack([F, FC])[have].astype(np.float32),
-             names=np.array(list(BASE_METRIC) + ["stand_dist_mm"] + CROWN), manifest_row=np.where(have)[0])
+    EC = cues[:, 1:3]                                                   # paper 2's own edge flags
+    np.savez(os.path.join(d, "metric_features.npz"), feats=np.hstack([F, FC, EC])[have].astype(np.float32),
+             names=np.array(list(BASE_METRIC) + ["stand_dist_mm"] + CROWN + ["top_clip", "bot_clip"]),
+             manifest_row=np.where(have)[0])
     mask = np.zeros((S, S), np.uint8); mask[6:26, 12:20] = 1
     for tag, name in (("training", "Training"), ("testing_still", "Testing/Still"),
                       ("testing_walking", "Testing/Walking")):
@@ -468,6 +471,8 @@ def main():
               and np.array_equal(np.isnan(ex.MC[:, 1:]), np.repeat((top | ~have)[:, None], len(CROWN) - 1, 1))
               and np.array_equal(np.isnan(ex.MC[:, 0]), top | ~have | hw_sent) and hw_sent.sum() > 0
               and sd_ok(ex.M12) and sd_ok(ex.MC) and np.array_equal(ex.M, step1_M, equal_nan=True))
+        check("clip edge flags: the cue flags and the measurement flags agree on every measured frame",
+              ex.edge_agree == [1.0, 1.0, int(have.sum())])
         p3 = os.path.join(d, "prep_x3")
         os.makedirs(p3)
         for fn in ("manifest.npz", "cues.npz"):
@@ -733,6 +738,177 @@ def main():
             check("rule consistency refuses single frames", False)
         except SystemExit as x:
             check("rule consistency refuses single frames", "window or recording" in str(x))
+
+        # steps 3 and 4 of the accuracy plan: T-norm with the measurements, verification, seed ensembles
+        NS = argparse.Namespace
+        f0 = os.path.join(out, "emb_main_depth_scale_removed_random_s0_e2.npz")
+        f1 = os.path.join(out, "emb_main_depth_scale_removed_random_s1_e2.npz")
+        e1 = paper3.load_net(f0, True)
+        gT, pW = e1["seq"] == "Training", e1["seq"] == "Testing/Walking"
+        psW, pfW = e1["subject"][pW], e1["frame"][pW]
+        blocks = [np.where(psW == q)[0][np.argsort(pfW[psW == q], kind="stable")][i:i + 4]
+                  for q in np.unique(psW) for i in range(0, 12, 4)]
+        win = lambda X: np.array([np.nanmean(X[b], 0) for b in blocks])
+        Sg = paper3.scores(e1["feats"][gT], e1["subject"][gT], e1["feats"][pW])[1]
+        Cg = paper3.scores(e1["cohort_feats"] if "cohort_feats" in e1 else e1["cohort_ens"][0], e1["cohort_subject"],
+                           e1["feats"][pW])[1]
+        tno = lambda S, C: (S - C.mean(1, keepdims=True)) / np.maximum(C.std(1, keepdims=True), 1e-12)
+        o_t = lambda **kw: NS(**{**dict(unit="frame", full_body=False, measure=False, measure_only=False,
+                                       measure_on="all", rule="tnorm"), **kw})
+        Tf = paper3.unit_scores(e1, "Training", "Testing/Walking", o_t(), None)[0]
+        Tw = paper3.unit_scores(e1, "Training", "Testing/Walking", o_t(unit="window"), None)[0]
+        check("T-norm of the network alone is the old formula: the unit's mean scores against the 28 minus the "
+              "mean of those against the 22, over their SD, per frame and per window",
+              np.allclose(Tf, tno(Sg, Cg), atol=1e-6) and np.allclose(Tw, tno(win(Sg), win(Cg)), atol=1e-6)
+              and Tw.shape == (84, 28))
+        cands_ = np.array(sorted(set(e1["subject"][gT].tolist())))
+        prW = e1["rows"][pW]
+        A0 = paper3.measure_scores(ex.M, e1["rows"][gT], e1["subject"][gT], prW, cands_)
+        An = paper3.measure_scores(ex.M, e1["rows"][gT], e1["subject"][gT], prW, cands_, np.nan)
+        B0 = paper3.clip_scores(ex.MC, e1["rows"][gT], e1["subject"][gT], prW, cands_)
+        Bn = paper3.clip_scores(ex.MC, e1["rows"][gT], e1["subject"][gT], prW, cands_, np.nan)
+        check("missing: NaN exactly where the default gives a zero row, the same values elsewhere",
+              all(np.array_equal(np.isnan(N).all(1), (Z == 0).all(1)) and (Z == 0).all(1).any()
+                  and np.array_equal(N[~np.isnan(N).all(1)], Z[~(Z == 0).all(1)]) for Z, N in ((A0, An), (B0, Bn))))
+        Xj = np.array([[0, 1, 1], [2, 3, 3], [np.nan, 1, 1], [5, 1, 1]])
+        two_ = paper3.clip_scores(Xj, np.array([0, 1]), np.array(["a", "b"]), np.array([3]), np.array(["a", "b"]))
+        three = paper3.clip_scores(Xj, np.array([0, 1, 2]), np.array(["a", "b", "k"]), np.array([3]),
+                                   np.array(["a", "b", "k"]))
+        check("the 22 share the columns: a column one of them lacks is dropped for every candidate too",
+              np.allclose(two_, [[-np.sqrt(25 / 3), -np.sqrt(17 / 3)]]) and np.allclose(three[0, :2], [0, -2]))
+        ref_ = np.isin(np.array(sorted(set(np.r_[e1["subject"][gT], e1["cohort_subject"]].tolist()))),
+                       e1["cohort_subject"])
+        gs_u, gr_u = np.r_[e1["subject"][gT], e1["cohort_subject"]], np.r_[e1["rows"][gT], e1["cohort_rows"]]
+        cu_ = np.array(sorted(set(gs_u.tolist())))
+        fm = ex.full_body[gr_u]
+        M2 = paper3.measure_scores(ex.M, gr_u[fm], gs_u[fm], prW, cu_, np.nan)
+        M2[~ex.full_body[prW]] = np.nan
+        Tm = np.nan_to_num(paper3.standardise(win(M2), ref_))[:, ~ref_]
+        Wmo = paper3.unit_scores(e1, "Training", "Testing/Walking",
+                                 o_t(unit="window", measure_only=True, measure_on="full-body"), ex)[0]
+        Wme = paper3.unit_scores(e1, "Training", "Testing/Walking",
+                                 o_t(unit="window", measure=True, measure_on="full-body"), ex)[0]
+        first = np.arange(84) % 3 == 0              # each person's first window: frames 0-30, all clipped
+        check("T-norm with the measurements (full-body, windows): a window without a measured frame adds exactly "
+              "0 (the network alone decides); elsewhere the measurements' window mean over their measured frames, "
+              "T-normed by the 22, added to the network's T-score",
+              np.array_equal(Wmo[first], np.zeros((28, 28))) and np.array_equal(Wme[first], Tw[first])
+              and np.allclose(Wmo, Tm, atol=1e-9) and np.allclose(Wme, Tw + Tm, atol=1e-9)
+              and not np.allclose(Wme[~first], Tw[~first]))
+        Fco = paper3.unit_scores(e1, "Training", "Testing/Walking", o_t(measure_only=True, measure_on="clip"), ex)[0]
+        whp, tcp = ex.full_body[prW], top[prW]
+        tnf = lambda X: np.nan_to_num(paper3.standardise(X, ref_))[:, ~ref_]
+        check("T-norm with the measurements by clip, per frame: the 28 frames cut at the top are 0, the 84 cut at "
+              "the feet the crown bands' T-score, the 224 whole frames the twelve's, all scored with the 22",
+              np.array_equal(Fco[tcp], np.zeros((28, 28)))
+              and np.allclose(Fco[~whp & ~tcp], tnf(paper3.clip_scores(ex.MC, gr_u, gs_u, prW[~whp & ~tcp], cu_, np.nan)))
+              and np.allclose(Fco[whp], tnf(paper3.clip_scores(ex.M12, gr_u, gs_u, prW[whp], cu_, np.nan))))
+        o_w = NS(unit="window", full_body=False, measure=True, measure_only=False, measure_on="full-body")
+        ep = paper3.load_emb(f0)
+        e01 = paper3.load_net([f0, f1])
+        o_f = NS(unit="frame", full_body=False, measure=False, measure_only=False, measure_on="all")
+        S0 = paper3.unit_scores(paper3.load_emb(f0), "Training", "Testing/Walking", o_f, None)[0]
+        S1 = paper3.unit_scores(paper3.load_emb(f1), "Training", "Testing/Walking", o_f, None)[0]
+        std = paper3.standardise
+        try:
+            paper3.load_net([f0, os.path.join(out, "emb_fold0_one_depth_scale_removed_random_s0_e2.npz")])
+            mixed = False
+        except SystemExit:
+            mixed = True
+        check("seed ensembles: one member is the single network bit for bit; two are their standardised scores "
+              "summed and standardised again; networks on different frames are refused",
+              all(np.array_equal(x, y) for x, y in zip(paper3.match(ep, "Training", "Testing/Walking", o_w, ex),
+                                                       paper3.match(dict(ep, ens=[ep["feats"]]), "Training",
+                                                                    "Testing/Walking", o_w, ex)))
+              and np.allclose(paper3.unit_scores(e01, "Training", "Testing/Walking", o_f, None)[0],
+                              std(std(S0) + std(S1))) and mixed)
+        pa, pb = (np.array([1.0]), np.array([0]), np.array([0.0]), np.array([0])), \
+                 (np.array([0.0]), np.array([0]), np.array([1.0]), np.array([0]))
+        r1_, r2_ = paper3.boot_auroc([[pa], [pb]], 1), paper3.boot_auroc([[pa], [pb]], 1)
+        check("boot_auroc: identical draws for identical input; seeds with AUROC 1 and 0 resampled give "
+              "0, 0.5 or 1, from 0 to 1",
+              np.array_equal(r1_, r2_) and set(np.round(r1_, 9)) <= {0.0, 0.5, 1.0}
+              and np.percentile(r1_, 2.5) == 0 and np.percentile(r1_, 97.5) == 1)
+        vrow = [r for r in rjd["rows"] if (r["modality"], r["input"], r["network"], r["protocol"])
+                == ("depth", "scale_removed", "random", "cross")][0]
+        va_, ng = [], []
+        for fx in (f0, f1):
+            Sx, cx, px = paper3.unit_scores(paper3.load_emb(fx), "Training", "Testing/Walking", o_f, None)[:3]
+            own = cx[None, :] == px[:, None]
+            va_.append(paper3.auroc(Sx[own], Sx[~own])); ng.append((own.sum(), (~own).sum()))
+        check("verification in reject: every unit against all 28 (336 genuine and 336 x 27 impostor scores per "
+              "seed), AUROC as computed by hand, EER in [0, 1], ordered intervals, per-person rank-1 among 28 as "
+              "the grid's; every row has an ordered rejection AUROC interval; fold rows have no verification",
+              abs(vrow["verify_auroc"] - np.mean(va_)) < 1e-12 and ng == [(336, 336 * 27)] * 2
+              and abs(vrow["person_rank1_28"][0] - cell("all", "none", "frame")["person_rank1"]) < 1e-12
+              and all(0 <= r["verify_eer"] <= 1 and r["verify_interval"][0] <= r["verify_interval"][1]
+                      and r["auroc_interval"][0] <= r["auroc_interval"][1] for r in rjd["rows"])
+              and not any("verify_auroc" in r for r in rf))
+        paper3.main(["reject", "--out", out, "--E", "2", "--rule", "tnorm", "--unit", "window"])
+        plain = {(r["modality"], r["protocol"]): r for r in latest("reject_E2_window_tnorm")["rows"]}
+        for on, unit in (("full-body", "window"), ("clip", "recording")):
+            paper3.main(["reject", "--out", out, "--E", "2", "--prep", prep, "--rule", "tnorm", "--measure",
+                         "--measure-on", on, "--unit", unit])
+            rm = latest(f"reject_E2_{unit}_measure_on-{on.replace('-', '')}_tnorm")
+            alone = [r for r in rm["rows"] if r["scoring"] == "network alone"]
+            ac = rm["auroc_contrasts"]
+            mine = [c for c in ac if c["contrast"] == "network + measurements minus network alone"]
+            check(f"reject --rule tnorm --measure --measure-on {on} --unit {unit}: 8 rows (2 cells with a cohort x "
+                  f"2 protocols x network alone and + measurements); the network-alone rows as the run without "
+                  f"--measure (window); one rejection and one verification contrast with its reading per cell and "
+                  f"protocol; TPIR contrasts at both FPIRs; every interval ordered",
+                  len(rm["rows"]) == 8 and len(alone) == 4
+                  and (unit != "window" or all(all(r[f] == plain[r["modality"], r["protocol"]][f] for f in
+                                                   ("auroc", "tpir_fpir10", "closed_rank1", "verify_auroc"))
+                                               for r in alone))
+                  and sorted((c["quantity"], c["reading"] in ({"improved", "limitation"} if c["quantity"] ==
+                              "rejection AUROC" else {"gain", "loss", "not shown"})) for c in mine)
+                  == sorted([("rejection AUROC", True), ("verification AUROC", True)] * 4)
+                  and sum(c["contrast"] == "network + measurements minus network alone" for c in rm["contrasts"]) == 8
+                  and all(c["lo"] <= c["hi"] for c in ac + rm["contrasts"]))
+        dsr = [r for r in alone if r["modality"] == "depth" and r["protocol"] == "cross"]
+        ct = cell("all", "none", "recording")
+        check("T-norm keeps each unit's order: the network alone's per-person rank-1 among 28 is the cosine "
+              "network's (recording, seeds 0-1)",
+              len(dsr) == 1 and abs(dsr[0]["person_rank1_28"][0] - ct["person_rank1"]) < 1e-12)
+        for bad, why in ((["--ensemble"], "without tnorm"), (["--ensemble", "--rule", "tnorm", "--folds"], "with --folds")):
+            try:
+                paper3.main(["reject", "--out", out, "--E", "2"] + bad)
+                check(f"reject --ensemble is refused {why}", False)
+            except SystemExit as x:
+                check(f"reject --ensemble is refused {why}", "--ensemble needs" in str(x))
+        sg, nb = paper3.SEED_GROUPS, paper3.N_BOOT
+        paper3.N_BOOT = 300
+        paper3.SEED_GROUPS = ((0,), (1,))
+        paper3.main(["ensemble", "--out", out, "--E", "2", "--prep", prep, "--unit", "window", "--measure",
+                     "--measure-on", "full-body"])
+        en1 = latest("ensemble_E2_window_measure_on-fullbody")
+        r_dsr = [r for r in en1["rows"] if (r["modality"], r["input"], r["protocol"]) == ("depth", "scale_removed", "cross")]
+        check("ensemble with groups of one seed: every ensemble minus singles exactly 0, every verdict stop (5 "
+              "cells with both seeds x 2 protocols); the mean of the groups' singles is the grid's per-person rank-1",
+              all(tuple(r["minus_singles"]) == (0.0, 0.0, 0.0) for r in en1["rows"])
+              and len(en1["verdicts"]) == 10 and all(v["verdict"] == "stop" for v in en1["verdicts"])
+              and abs(np.mean([r["singles"][0] for r in r_dsr]) - cell("all", "full-body frames", "window")["person_rank1"])
+              < 1e-12)
+        paper3.SEED_GROUPS = ((0, 1),)
+        time.sleep(1.1)              # the same result name, stamped to the second
+        paper3.main(["ensemble", "--out", out, "--E", "2", "--prep", prep, "--unit", "window", "--measure",
+                     "--measure-on", "full-body"])
+        en2 = latest("ensemble_E2_window_measure_on-fullbody")
+        check("ensemble of seeds 0-1: 5 cells x 2 protocols; ensemble minus singles is the difference of the two; "
+              "intervals ordered; colour minus depth for full frame and normalised person x 2 protocols",
+              len(en2["rows"]) == 10 and not en2["verdicts"]
+              and all(abs(r["minus_singles"][0] - (r["ensemble"][0] - r["singles"][0])) < 1e-12
+                      and all(x[1] <= x[2] for x in (r["ensemble"], r["singles"], r["minus_singles"]))
+                      for r in en2["rows"])
+              and len(en2["colour_minus_depth"]) == 4)
+        paper3.main(["reject", "--out", out, "--E", "2", "--rule", "tnorm", "--ensemble"])
+        ren = latest("reject_E2_frame_tnorm_ensemble")["rows"]
+        check("reject --rule tnorm --ensemble: only depth normalised person has a cohort for both seeds; 2 rows "
+              "with seeds 0-1",
+              len(ren) == 2 and all(r["modality"] == "depth" and r["seeds"] == [0, 1] and 0 <= r["auroc"] <= 1
+                                    and r["auroc_interval"][0] <= r["auroc_interval"][1] for r in ren))
+        paper3.SEED_GROUPS, paper3.N_BOOT = sg, nb
 
         dep, msk = np.full((256, 256), 3000, np.uint16), np.zeros((256, 256), np.uint8)
         msk[40:200, 100:150] = 1

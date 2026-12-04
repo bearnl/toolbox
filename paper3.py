@@ -114,6 +114,18 @@ scored at S and compared with the triplet network. table, folds and reject also 
                                 person with people and seeds resampled, each minus the network on
                                 single frames, and by clip (alone) minus full-body frames (alone),
                                 paired; explored on the test people, so reported whole
+    python paper3.py ensemble --out <folder> --E <E> [the options above]
+                                each complete group of SEED_GROUPS (seeds 0-4, 5-9) of the
+                                triplet network scored as one network (standardised scores
+                                summed), per person, against the mean of its own single seeds;
+                                verdict by the rule fixed before the results
+reject --rule tnorm also takes --measure / --measure-only (each matcher, network and body
+measurements, is T-normed by the probe unit's scores against the 22 and the T-scores are
+added; a frame without a measurement is left out of its unit) and --ensemble; every run
+scores the network alone beside it on the same files, splits and units, and reports the
+AUROC with an interval resampling people and seeds, probe-to-person verification (every unit
+against all 28 enrolled: AUROC, EER, per-person rank-1), and each scoring minus the network
+alone. TPIR thresholds: each split's from the never-enrolled probes of the other splits.
 
 Runs (python paper3.py runs <group> --net triplet | siamese | pairbce | contrastive | identity |
 pairbce-f; the lists of the other networks leave out the untrained runs, which have no loss of
@@ -778,9 +790,11 @@ def ranks(G, gsub, Pf, psub, head=None):
     return ranks_of(S, cands, psub)
 
 
-def standardise(S):
-    """Scores standardised over the candidates of each probe."""
-    return (S - S.mean(1, keepdims=True)) / np.maximum(S.std(1, keepdims=True), 1e-12)
+def standardise(S, ref=slice(None)):
+    """Scores standardised per probe over the columns ref (every candidate; with --rule tnorm
+    the 22 training people, which makes it the T-norm)."""
+    R = np.ascontiguousarray(S[:, ref])   # row by row, so float32 sums run as on the 22's own matrix
+    return (S - R.mean(1, keepdims=True)) / np.maximum(R.std(1, keepdims=True), 1e-12)
 
 
 class Extra:
@@ -842,24 +856,25 @@ def crown_valid(names, stature, crown):
         return crown[:, None] & (reach[None, :] <= stature[:, None])
 
 
-def clip_scores(X, grows, gsub, prows, cands):
+def clip_scores(X, grows, gsub, prows, cands, missing=0.0):
     """Minus the root mean square difference between each probe frame and the per-column median of
     each candidate's gallery frames (NaN: not measured), over the columns the probe has and every
     candidate's median has, so all candidates of a probe are compared on the same columns. A probe
-    with none gets zeros (no information)."""
+    with none gets `missing` (0.0: no information; NaN: left out of its unit, --rule tnorm)."""
     import warnings
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         proto = np.stack([np.nanmedian(X[grows[gsub == c]], 0) for c in cands])
         proto[:, ~np.isfinite(proto).all(0)] = np.nan
         S = -np.sqrt(np.nanmean((X[prows][:, None, :] - proto[None]) ** 2, 2))
-    return np.where(np.isfinite(S), S, 0.0)
+    return np.where(np.isfinite(S), S, missing)
 
 
-def measure_scores(M, grows, gsub, prows, cands):
+def measure_scores(M, grows, gsub, prows, cands, missing=0.0):
     """Minus the Euclidean distance between each probe frame's measurements and the median of
-    each candidate's gallery frames. A probe without measurements gets zeros (no information);
-    a candidate without measured gallery frames gets the probe's lowest score."""
+    each candidate's gallery frames. A probe without measurements gets `missing` (0.0: no
+    information; NaN: left out of its unit, --rule tnorm); a candidate without measured gallery
+    frames gets the probe's lowest score."""
     import warnings
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -869,7 +884,7 @@ def measure_scores(M, grows, gsub, prows, cands):
     no_proto = ~np.isfinite(proto).all(1)
     if no_proto.any() and (~no_proto).any():
         S[:, no_proto] = S[:, ~no_proto].min(1, keepdims=True)
-    S[~np.isfinite(S).all(1)] = 0.0
+    S[~np.isfinite(S).all(1)] = missing
     return S
 
 
@@ -881,51 +896,71 @@ def match(e, gseq, pseq, a, ex):
 
 def unit_scores(e, gseq, pseq, a, ex, enrolled=None):
     """(scores of each probe unit against each gallery person, gallery people, subject and
-    first row of each unit); enrolled limits the gallery to those people."""
+    first row of each unit); enrolled limits the gallery to those people. e["ens"] (load_net):
+    several networks on the same frames scored as one, their standardised scores summed and
+    standardised again. With --rule tnorm the 22 training people join every matcher as
+    candidates (the network: their cohort embeddings; the measurements: their Training frames,
+    so the same columns as the candidates); each matcher is averaged over the frames of the unit
+    it scored, T-normed by the unit's scores against the 22, and the T-scores are summed with
+    equal weight (a matcher that scored no frame of the unit adds 0)."""
+    import warnings
     g, p = e["seq"] == gseq, e["seq"] == pseq
     if enrolled is not None:
         g &= np.isin(e["subject"], enrolled)
     if ex is not None and a.full_body:
         p &= ex.full_body[e["rows"]]
-    hd = head_of(e)
-    cands, S = scores(e["feats"][g], e["subject"][g], e["feats"][p], hd)
-    if ex is not None and ex.M is not None and (a.measure or a.measure_only):
-        if a.measure_on == "clip":   # the twelve with the whole body in view, the crown bands where only the feet are cut
-            G, pr = (e["rows"][g], e["subject"][g]), e["rows"][p]
-            S2 = np.where(ex.full_body[pr][:, None], standardise(clip_scores(ex.M12, *G, pr, cands)),
-                          standardise(clip_scores(ex.MC, *G, pr, cands)))  # crown cut: zeros, the network alone
-        else:
-            gm, pm = g, None
-            if a.measure_on == "full-body":  # measurements only from frames with the whole body in view
-                gm, pm = g & ex.full_body[e["rows"]], ex.full_body[e["rows"][p]]
-            S2 = standardise(measure_scores(ex.M, e["rows"][gm], e["subject"][gm], e["rows"][p], cands))
-            if pm is not None:
-                S2[~pm] = 0.0            # a probe frame cut by the image edge: no information
-        S = S2 if a.measure_only else standardise(S) + S2
     rule = getattr(a, "rule", "best")
-    C = scores(e["cohort_feats"], e["cohort_subject"], e["feats"][p], hd)[1] if rule == "tnorm" else None
+    tn = rule == "tnorm"
+    gsub, grows, pr = e["subject"][g], e["rows"][g], e["rows"][p]
+    if tn:                           # the 22 as extra candidates; their columns are split off at the end
+        gsub, grows = np.r_[gsub, e["cohort_subject"]], np.r_[grows, e["cohort_rows"]]
+    Ss = []
+    for i, F in enumerate(e.get("ens", [e["feats"]])):
+        cands, S = scores(F[g], e["subject"][g], F[p], head_of(e))
+        if tn:                       # the 22 scored apart: the same float32 products as before step 3
+            cc, C = scores(e["cohort_ens"][i], e["cohort_subject"], F[p], head_of(e))
+            cands, S = np.r_[cands, cc], np.hstack([S, C])
+        Ss.append(S)
+    ref = np.isin(cands, e["cohort_subject"]) if tn else slice(None)
+    S = Ss[0] if len(Ss) == 1 else standardise(sum(standardise(x, ref) for x in Ss), ref)  # an ensemble counts once
+    mats = [S]
+    if ex is not None and ex.M is not None and (a.measure or a.measure_only):
+        miss = np.nan if tn else 0.0
+        if a.measure_on == "clip":   # the twelve with the whole body in view, the crown bands where only the feet
+            S2 = np.where(ex.full_body[pr][:, None],   # are cut, one call over every candidate: the same columns
+                          clip_scores(ex.M12, grows, gsub, pr, cands, miss),
+                          clip_scores(ex.MC, grows, gsub, pr, cands, miss))   # crown cut: missing
+        else:
+            gm = ex.full_body[grows] if a.measure_on == "full-body" else np.ones(len(grows), bool)
+            S2 = measure_scores(ex.M, grows[gm], gsub[gm], pr, cands, miss)
+            if a.measure_on == "full-body":
+                S2[~ex.full_body[pr]] = miss     # a probe frame cut by the image edge: no information
+        if tn:
+            mats = [S2] if a.measure_only else [S, S2]
+        else:                        # standardised per probe, zeros stay zeros
+            mats = [standardise(S2) if a.measure_only else standardise(S) + standardise(S2)]
     psub, prow, pfr = e["subject"][p], e["rows"][p], e["frame"][p]
     if a.unit != "frame":            # average the scores over windows or whole recordings
         if rule == "consistency":    # or the share of frames whose best match is each candidate
-            S = (S == S.max(1, keepdims=True)).astype(np.float64)
-        units, usub, urow, cu = [], [], [], []
+            mats = [(X == X.max(1, keepdims=True)).astype(np.float64) for X in mats]
+        blocks = []
         for s in np.unique(psub):
             idx = np.where(psub == s)[0]
             idx = idx[np.argsort(pfr[idx], kind="stable")]
-            blocks = ([idx] if a.unit == "recording"
-                      else [idx[i:i + WINDOW] for i in range(0, len(idx) - WINDOW + 1, WINDOW)])
-            for blk in blocks:
-                units.append(S[blk].mean(0)); usub.append(s); urow.append(prow[blk[0]])
-                if C is not None:
-                    cu.append(C[blk].mean(0))
-        S, psub, prow = np.array(units).reshape(-1, len(cands)), np.array(usub), np.array(urow)
-        if C is not None:
-            C = np.array(cu).reshape(len(S), -1)
+            blocks += ([idx] if a.unit == "recording"
+                       else [idx[i:i + WINDOW] for i in range(0, len(idx) - WINDOW + 1, WINDOW)])
+        mean = np.nanmean if tn else np.mean       # tnorm: unmeasured frames are left out (NaN)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            mats = [np.array([mean(X[b], 0) for b in blocks]).reshape(len(blocks), X.shape[1]) for X in mats]
+        first = np.array([b[0] for b in blocks], dtype=int)
+        psub, prow = psub[first], prow[first]
     elif rule == "consistency":
         sys.exit("error: --rule consistency needs --unit window or recording")
-    if C is not None:                # each score against the probe's scores with known strangers
-        S = (S - C.mean(1, keepdims=True)) / np.maximum(C.std(1, keepdims=True), 1e-12)
-    return S, cands, psub, prow
+    if not tn:
+        return mats[0], cands, psub, prow
+    S = sum(np.nan_to_num(standardise(X, ref)) for X in mats)   # each matcher against the known strangers
+    return S[:, ~ref], cands[~ref], psub, prow
 
 
 def interval(parts, seed=0):
@@ -937,6 +972,24 @@ def interval(parts, seed=0):
 def load_emb(path):
     d = np.load(path, allow_pickle=False)
     return {k: d[k] for k in d.files}
+
+
+def cohort_path(f):
+    return os.path.join(os.path.dirname(f), "cohort_" + os.path.basename(f)[len("emb_"):])
+
+
+def load_net(f, cohort=False):
+    """One network's embeddings (f a file), or several networks on the same frames scored as one
+    (f a list: a seed ensemble, e["ens"]), with the 22's cohort embeddings of each when asked."""
+    fs = [f] if isinstance(f, str) else list(f)
+    es = [load_emb(x) for x in fs]
+    cs = [load_emb(cohort_path(x)) for x in fs] if cohort else []
+    if any(not np.array_equal(x["rows"], y[0]["rows"]) for y in (es, cs) if y for x in y):
+        sys.exit(f"error: the networks of an ensemble embed different frames: {fs}")
+    e = dict(es[0], ens=[x["feats"] for x in es])
+    if cs:
+        e.update(cohort_ens=[c["feats"] for c in cs], cohort_subject=cs[0]["subject"], cohort_rows=cs[0]["rows"])
+    return e
 
 
 def best_constant(subj):
@@ -1215,6 +1268,63 @@ def cmd_grid(a):
     write_result(a.out, f"grid_{tag_E(a)}", dict(E=a.E, E_siamese=a.E_siamese, n_boot=N_BOOT, rows=rows))
 
 
+
+def cmd_ensemble(a):
+    """Seed ensembles of the triplet network: each complete group of SEED_GROUPS scored as one
+    network (unit_scores) in the recipe the options give, against the mean of its own single
+    seeds, same and cross. Per-person rank-1; the ensemble and its gain over its singles (paired
+    per person) resample people only (the ensemble uses the seeds up), the singles people and
+    seeds; colour minus depth for both. The verdict is the rule fixed before the results (step 4
+    of the accuracy plan): stop if either group gains under 1 point; go if both gain 2 points or
+    more with intervals above 0; unclear otherwise."""
+    import warnings
+    ex, rows, R = extra_for(a), [], {}
+    for (mod, cond, how), files in sorted(cells_main(a).items()):
+        if how != NET:
+            continue
+        for gi, grp in enumerate(SEED_GROUPS):
+            if not all(s in files for s in grp):
+                continue
+            e = load_net([files[s] for s in grp])
+            for name in ("same", "cross"):
+                parts = [((r == 1).astype(float), su) for r, su, _ in
+                         (match(x, *PROTOCOLS[name], a, ex) for x in [e] + [dict(e, ens=[F]) for F in e["ens"]])]
+                people, Ri = person_rates(parts)          # row 0 the ensemble, then its single seeds
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    D = Ri[:1] - np.nanmean(Ri[1:], 0, keepdims=True)
+                    per_seed = [float(np.nanmean(r)) for r in Ri[1:]]
+                R[mod, cond, gi, name] = (people, Ri)
+                rows.append(dict(modality=mod, input=cond, group=gi, seeds=list(grp), protocol=name,
+                                 ensemble=people_seeds_interval(Ri[:1]), singles=people_seeds_interval(Ri[1:]),
+                                 per_seed=per_seed, minus_singles=people_seeds_interval(D)))
+    verdicts = []
+    for key in sorted({(r["modality"], r["input"], r["protocol"]) for r in rows}):
+        d = [r["minus_singles"] for r in rows if (r["modality"], r["input"], r["protocol"]) == key]
+        if len(SEED_GROUPS) > 1 and len(d) == len(SEED_GROUPS):     # the rule compares two groups
+            v = ("stop" if any(x < 0.01 for x, _, _ in d)
+                 else "go" if all(x >= 0.02 and lo > 0 for x, lo, _ in d) else "unclear")
+            verdicts.append(dict(zip(("modality", "input", "protocol"), key), verdict=v))
+    cmd = [dict(input=c, group=gi, protocol=n, ensembles=people_seeds_interval(Ri[:1] - Rd[:1]),
+                singles=people_seeds_interval(Ri[1:] - Rd[1:]))        # the singles seed-matched
+           for (m, c, gi, n), (pp, Ri) in sorted(R.items()) if m == "rgb" and ("depth", c, gi, n) in R
+           for pd, Rd in [R["depth", c, gi, n]] if np.array_equal(pp, pd)]
+    pct = lambda t: f"{100 * t[0]:5.1f} [{100 * t[1]:5.1f}, {100 * t[2]:5.1f}]"
+    print(f"setting: {setting(a)}; per-person rank-1 (people weighted equally); ensemble: people resampled; "
+          f"singles: people and seeds resampled")
+    for r in rows:
+        print(f"{r['modality']:5s} {r['input']:14s} seeds {','.join(map(str, r['seeds'])):10s} {r['protocol']:5s} "
+              f"ensemble {pct(r['ensemble'])}  singles {pct(r['singles'])}  per seed "
+              + " ".join(f"{100 * v:.1f}" for v in r["per_seed"]) + f"  ensemble minus singles {pct(r['minus_singles'])}")
+    for v in verdicts:
+        print(f"verdict {v['modality']} {v['input']} {v['protocol']}: {v['verdict']}")
+    for c in cmd:
+        print(f"colour minus depth {c['input']} group {c['group']} {c['protocol']}: ensembles {pct(c['ensembles'])}, "
+              f"singles {pct(c['singles'])}")
+    write_result(a.out, f"ensemble_{tag_E(a)}_{setting(a)}",
+                 dict(E=a.E, setting=setting(a), seed_groups=SEED_GROUPS, n_boot=N_BOOT, rows=rows,
+                      verdicts=verdicts, colour_minus_depth=cmd))
+
 FOLD_ARMS = ("one", "two", "two22")
 
 
@@ -1305,6 +1415,10 @@ FPIRS = (0.01, 0.10)
 CURVE = (0.01, 0.02, 0.05, 0.10, 0.20, 0.50)
 N_UNSEEN = 15
 N_OPEN_BOOT = 2000
+SEED_GROUPS = (tuple(range(5)), tuple(range(5, 10)))   # seed ensembles: each complete group scored as one network
+NET_ALONE = "network alone"                            # reject: every other scoring is paired with it
+THRESHOLD_RULE = ("each split's threshold from the never-enrolled probes of the other splits (test people, never "
+                  "the split's own); AUROC needs no threshold")
 
 
 def held_out(splits):
@@ -1364,36 +1478,44 @@ def cmd_reject(a):
     FPIR reached (every threshold from the other splits of the same network), the DET points,
     and colour minus depth and each other network minus triplet in TPIR on identical draws
     of people."""
-    if a.measure or a.measure_only:
-        sys.exit("error: reject does not take --measure: the combined scores are standardised per "
-                 "probe, so the best one says how far the top candidate stands out, not how close "
-                 "it is, and a threshold on it cannot reject people who were never enrolled")
-    ex, rows, boots = extra_for(a), [], {}
+    if (a.measure or a.measure_only) and a.rule != "tnorm":
+        sys.exit("error: reject takes --measure only with --rule tnorm: otherwise the combined scores are "
+                 "standardised per probe, so the best one says how far the top candidate stands out, not how "
+                 "close it is, and a threshold on it cannot reject people who were never enrolled")
+    if a.ensemble and (a.rule != "tnorm" or a.folds):
+        sys.exit("error: --ensemble needs --rule tnorm and the main runs (a summed standardised score cannot "
+                 "be thresholded without the T-norm)")
+    ex, rows, boots, aboots = extra_for(a), [], {}, {}
     if a.folds:
         jobs = [(key, "cross", files) for key, files in sorted(fold_cells(a, ("one", "two")).items())]
     else:
-        jobs = [(key, name, files) for key, files in sorted(cells_main(a).items()) for name in ("same", "cross")]
-    cohort = lambda f: os.path.join(os.path.dirname(f), "cohort_" + os.path.basename(f)[len("emb_"):])
+        cells = cells_main(a)
+        if a.ensemble:               # each complete seed group of the triplet network as one network
+            cells = {k: {i: [v[s] for s in G] for i, G in enumerate(SEED_GROUPS) if all(s in v for s in G)}
+                     for k, v in cells.items() if k[2] == NET}
+        jobs = [(key, name, files) for key, files in sorted(cells.items()) for name in ("same", "cross")]
     if a.rule == "tnorm":            # needs the stranger cohort of each run (runs cohort)
         if a.folds:
             sys.exit("error: --rule tnorm is for the main runs (their cohort is the 22 training people)")
-        jobs = [(k, n, {s: f for s, f in files.items() if os.path.exists(cohort(f))}) for k, n, files in jobs]
+        jobs = [(k, n, {s: f for s, f in files.items()
+                        if all(os.path.exists(cohort_path(x)) for x in ([f] if isinstance(f, str) else f))})
+                for k, n, files in jobs]
         for k, n, files in jobs:
             if not files:
                 print(f"[skip] {', '.join(k)}, {n}: no cohort embeddings at this checkpoint")
         jobs = [j for j in jobs if j[2]]
         if not jobs:
             sys.exit("error: no cohort embeddings found; run the cohort runs first (paper3.py runs cohort)")
-    for (mod, cond, how), name, files in jobs:
+    opts = [(NET_ALONE, argparse.Namespace(**{**vars(a), "measure": False, "measure_only": False}))]
+    if a.measure or a.measure_only:  # every other scoring on identical files, splits and units
+        opts.append(("measurements alone" if a.measure_only else "network + measurements", a))
+    for ((mod, cond, how), name, files), (label, o) in [(j, x) for j in jobs for x in opts]:
         gseq, pseq = PROTOCOLS[name]
-        per_seed = []
+        per_seed, ver = [], []
         for seed in sorted(files):
             networks = []
             for f in (files[seed] if a.folds else [files[seed]]):
-                e = load_emb(f)
-                if a.rule == "tnorm":
-                    c = load_emb(cohort(f))
-                    e["cohort_feats"], e["cohort_subject"] = c["feats"], c["subject"]
+                e = load_net(f, a.rule == "tnorm")
                 if a.folds:
                     seven = sorted(set(e["subject"][e["seq"] == pseq].tolist()))
                     others = sorted(set(e["subject"][e["seq"] == gseq].tolist()) - set(seven))
@@ -1404,12 +1526,14 @@ def cmd_reject(a):
                     turns = [(held, [s for s in test28 if s not in held]) for held in test_folds(test28)]
                 splits = []
                 for held, enrolled in turns:
-                    S, cands, psub, _ = unit_scores(e, gseq, pseq, a, ex, enrolled)
+                    S, cands, psub, _ = unit_scores(e, gseq, pseq, o, ex, enrolled)
                     top, pred, unk = S.max(1), cands[S.argmax(1)], np.isin(psub, held)
                     true = S[np.where(~unk)[0], np.searchsorted(cands, psub[~unk])]
                     splits.append((top[unk], psub[unk], top[~unk], pred[~unk] == psub[~unk], psub[~unk], true))
                 networks.append(splits)
             per_seed.append(networks)
+            if not a.folds:          # probe-to-person verification: every unit against all 28 enrolled
+                ver.append(unit_scores(e, gseq, pseq, o, ex)[:3])
         people = np.unique(np.concatenate([np.concatenate([s[1], s[4]]) for nw in per_seed for sp in nw for s in sp]))
         closed, aucs, prepared, diag = [], [], [], []
         for networks in per_seed:
@@ -1432,32 +1556,60 @@ def cmd_reject(a):
             prepared.append(prep)
         one = np.ones(len(people))
         point = {f: np.mean([open_rates(p, f, one) for p in prepared], axis=0) for f in CURVE}
-        row = dict(modality=mod, input=cond, network=how, protocol=name, seeds=sorted(files),
+        row = dict(modality=mod, input=cond, network=how, protocol=name, scoring=label,
+                   seeds=[s for g in sorted(files) for s in SEED_GROUPS[g]] if a.ensemble else sorted(files),
                    closed_rank1=float(np.mean([p[0].mean() for p in closed])),
                    closed_interval=interval(closed), auroc=float(np.mean(aucs)), auroc_per_seed=aucs,
                    det=[dict(fpir_target=f, tpir=float(point[f][0]), fpir=float(point[f][1])) for f in CURVE],
                    diagnosis={k: (float(np.mean([d[k] for d in diag if d[k] is not None]))
                                   if any(d[k] is not None for d in diag) else None) for k in diag[0]})
+        ix = lambda q: np.searchsorted(people, q)
+        rej = [[(np.concatenate([s[2] for s in sp]), ix(np.concatenate([s[4] for s in sp])),
+                 np.concatenate([s[0] for s in sp]), ix(np.concatenate([s[1] for s in sp]))) for sp in nw]
+               for nw in per_seed]
+        reps = boot_auroc(rej, len(people))
+        aboots[(mod, cond, how, name, label, "rejection AUROC")] = (people, reps, row["auroc"])
+        row["auroc_interval"] = [float(x) for x in np.percentile(reps, [2.5, 97.5])]
+        if ver:                      # genuine: a unit against its own person; impostors: against the other 27
+            vi, va, ve, r1 = [], [], [], []
+            for S, cands, psub in ver:
+                if not np.isin(cands, people).all():
+                    sys.exit("error: verification needs probe units for every enrolled person")
+                own = cands[None, :] == psub[:, None]
+                i, j = np.broadcast_arrays(ix(psub)[:, None], ix(cands)[None, :])
+                vi.append([(S[own], i[own], S[~own], np.stack([i[~own], j[~own]], 1))])
+                va.append(auroc(S[own], S[~own])); ve.append(eer(S[own], S[~own]))
+                r1.append(((ranks_of(S, cands, psub) == 1).astype(float), psub))
+            vreps = boot_auroc(vi, len(people))
+            aboots[(mod, cond, how, name, label, "verification AUROC")] = (people, vreps, float(np.mean(va)))
+            row.update(verify_auroc=float(np.mean(va)), verify_auroc_per_seed=va,
+                       verify_interval=[float(x) for x in np.percentile(vreps, [2.5, 97.5])],
+                       verify_eer=float(np.mean(ve)), verify_eer_per_seed=ve,
+                       person_rank1_28=people_seeds_interval(person_rates(r1)[1]))
         for f in FPIRS:
             reps = open_boot(prepared, f, len(people))
-            boots[(mod, cond, how, name, f)] = (people, reps, float(point[f][0]))
+            boots[(mod, cond, how, name, label, f)] = (people, reps, float(point[f][0]))
             pc = round(100 * f)
             row[f"tpir_fpir{pc}"] = float(point[f][0])
             row[f"tpir_fpir{pc}_interval"] = (float(np.percentile(reps, 2.5)), float(np.percentile(reps, 97.5)))
             row[f"fpir_reached{pc}"] = float(point[f][1])
         rows.append(row)
-    print(f"setting: {setting(a)}; rule {a.rule}; "
+    print(f"setting: {setting(a)}; rule {a.rule}{'; seed ensembles' if a.ensemble else ''}; "
           + (f"fold networks, each of a fold's 7 never enrolled in turn, the other 6 and {N_UNSEEN} unseen "
              f"single-session people enrolled" if a.folds else "21 enrolled and 7 never enrolled per split, 4 splits")
-          + "; each threshold from the other splits of the same network")
-    print(f"{'modality':8s} {'input':24s} {'network':22s} {'protocol':9s} rank-1  AUROC   "
-          + "   ".join(f"TPIR at FPIR {round(100 * f)}% [95% interval] (FPIR reached)" for f in FPIRS))
+          + "; thresholds: " + THRESHOLD_RULE)
+    print(f"{'modality':8s} {'input':24s} {'network':22s} {'protocol':9s} {'scoring':22s} rank-1  AUROC [95%]   "
+          + "   ".join(f"TPIR at FPIR {round(100 * f)}% [95% interval] (FPIR reached)" for f in FPIRS)
+          + "   verification AUROC [95%], EER, per-person rank-1 among 28")
     for r in rows:
-        print(f"{r['modality']:8s} {r['input']:24s} {r['network']:22s} {r['protocol']:9s} "
-              f"{100 * r['closed_rank1']:5.1f}%  {r['auroc']:.3f}   "
+        print(f"{r['modality']:8s} {r['input']:24s} {r['network']:22s} {r['protocol']:9s} {r['scoring']:22s} "
+              f"{100 * r['closed_rank1']:5.1f}%  {r['auroc']:.3f} [{r['auroc_interval'][0]:.3f}, "
+              f"{r['auroc_interval'][1]:.3f}]   "
               + "   ".join(f"{100 * r[f'tpir_fpir{pc}']:5.1f}% [{100 * r[f'tpir_fpir{pc}_interval'][0]:.1f}, "
                          f"{100 * r[f'tpir_fpir{pc}_interval'][1]:.1f}] ({100 * r[f'fpir_reached{pc}']:.1f}%)"
-                         for pc in (round(100 * f) for f in FPIRS)))
+                         for pc in (round(100 * f) for f in FPIRS))
+              + (f"   {r['verify_auroc']:.3f} [{r['verify_interval'][0]:.3f}, {r['verify_interval'][1]:.3f}], "
+                 f"{100 * r['verify_eer']:.1f}%, {100 * r['person_rank1_28'][0]:.1f}" if "verify_auroc" in r else ""))
         if a.diagnose:
             d = r["diagnosis"]
             fmt = lambda v, p=3: "n/a" if v is None else f"{v:.{p}f}"
@@ -1465,28 +1617,74 @@ def cmd_reject(a):
                   f"never enrolled {fmt(d['best_unknown'])}; true person's score {fmt(d['true_score'])}; AUROC "
                   f"against never enrolled: correct {fmt(d['auroc_correct_vs_unknown'], 2)}, wrong "
                   f"{fmt(d['auroc_wrong_vs_unknown'], 2)}, true person's score {fmt(d['auroc_true_vs_unknown'], 2)}")
-    contrasts = []
-    for (mod, cond, how, name, f), (people, reps, t) in sorted(boots.items()):
+
+    def against(mod, cond, how, name, label):
         base = cond[:-len("-rgbmask")] if cond.endswith("-rgbmask") else cond
-        against = []
-        if mod == "rgb":
-            against.append(("colour minus depth", ("depth", base, how, name, f)))
+        out = [("colour minus depth", ("depth", base, how, name, label))] if mod == "rgb" else []
         if how in nets(a)[1:]:
-            against.append((f"{pair_name(how)} minus triplet", (mod, cond, NET, name, f)))
-        for what, other in against:
+            out.append((f"{pair_name(how)} minus triplet", (mod, cond, NET, name, label)))
+        if label != NET_ALONE:
+            out.append((f"{label} minus {NET_ALONE}", (mod, cond, how, name, NET_ALONE)))
+        return out
+
+    contrasts, auroc_contrasts = [], []
+    for (mod, cond, how, name, label, f), (people, reps, t) in sorted(boots.items()):
+        for what, other in against(mod, cond, how, name, label):
+            other += (f,)
             if other not in boots:
                 continue
             people2, reps2, t2 = boots[other]
             if not np.array_equal(people, people2):
                 sys.exit(f"error: {what} for {mod}, {cond}, {how}, {name}: the two cells have different people")
             d = reps - reps2
-            contrasts.append(dict(contrast=what, modality=mod, input=cond, network=how, protocol=name, fpir=f,
-                                  diff=t - t2, lo=float(np.percentile(d, 2.5)), hi=float(np.percentile(d, 97.5))))
-            print(f"{what}, {mod}, {cond}, {how}, {name}, TPIR at FPIR {round(100 * f)}%: {100 * (t - t2):+.1f} "
-                  f"[{100 * contrasts[-1]['lo']:+.1f}, {100 * contrasts[-1]['hi']:+.1f}]")
-    write_result(a.out, f"reject_{tag_E(a)}_{setting(a)}_{a.rule}{'_folds' if a.folds else ''}",
+            contrasts.append(dict(contrast=what, modality=mod, input=cond, network=how, protocol=name, scoring=label,
+                                  fpir=f, diff=t - t2, lo=float(np.percentile(d, 2.5)), hi=float(np.percentile(d, 97.5))))
+            print(f"{what}, {mod}, {cond}, {how}, {name}, {label}, TPIR at FPIR {round(100 * f)}%: "
+                  f"{100 * (t - t2):+.1f} [{100 * contrasts[-1]['lo']:+.1f}, {100 * contrasts[-1]['hi']:+.1f}]")
+    for (mod, cond, how, name, label, q), (people, reps, t) in sorted(aboots.items()):
+        for what, other in against(mod, cond, how, name, label):
+            other += (q,)
+            if other not in aboots:
+                continue
+            people2, reps2, t2 = aboots[other]
+            if not np.array_equal(people, people2):
+                sys.exit(f"error: {what} for {mod}, {cond}, {how}, {name}: the two cells have different people")
+            diff = t - t2
+            lo, hi = (float(x) for x in np.percentile(reps - reps2, [2.5, 97.5]))
+            reading = None           # the readings fixed before the results (step 3 of the accuracy plan)
+            if what == f"{label} minus {NET_ALONE}":
+                reading = (("improved" if diff >= 0.05 and lo > 0 else "limitation") if q == "rejection AUROC"
+                           else "gain" if lo > 0 else "loss" if hi < 0 else "not shown")
+            auroc_contrasts.append(dict(contrast=what, quantity=q, modality=mod, input=cond, network=how,
+                                        protocol=name, scoring=label, diff=diff, lo=lo, hi=hi, reading=reading))
+            print(f"{what}, {q}, {mod}, {cond}, {how}, {name}, {label}: {diff:+.3f} [{lo:+.3f}, {hi:+.3f}]"
+                  + (f"  -> {reading}" if reading else ""))
+    write_result(a.out, f"reject_{tag_E(a)}_{setting(a)}_{a.rule}{'_ensemble' if a.ensemble else ''}"
+                        f"{'_folds' if a.folds else ''}",
                  dict(E=a.E, E_siamese=a.E_siamese, setting=setting(a), rule=a.rule, folds=a.folds,
-                      n_open_boot=N_OPEN_BOOT, rows=rows, contrasts=contrasts))
+                      ensemble=a.ensemble, n_open_boot=N_OPEN_BOOT, threshold_rule=THRESHOLD_RULE,
+                      rows=rows, contrasts=contrasts, auroc_contrasts=auroc_contrasts))
+
+
+def boot_auroc(per_seed, k):
+    """Replicates of the seed-averaged AUROC: k people drawn with replacement (default_rng(0): the
+    same draws for every cell and scoring, whatever its number of seeds) and the seeds drawn with
+    replacement (default_rng(1)). per_seed[s]: one (positives, their people, negatives, their
+    people) per network, people as indices; a negative with two people (an impostor: probe a,
+    prototype b) counts c[a] c[b] times, as in pairs; a seed's networks are averaged."""
+    import warnings
+    w = lambda c, i: c[i] if i.ndim == 1 else c[i[:, 0]] * c[i[:, 1]]
+    per_seed = [[(p, ip, q[o], iq[o]) for p, ip, q, iq in nw for o in [np.argsort(q, kind="stable")]]
+                for nw in per_seed]
+    rp, rs, n, reps = np.random.default_rng(0), np.random.default_rng(1), len(per_seed), np.empty(N_OPEN_BOOT)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for b in range(N_OPEN_BOOT):
+            c = np.bincount(rp.integers(0, k, k), minlength=k).astype(np.float64)
+            reps[b] = np.nanmean([np.nanmean([weighted_auroc(p, w(c, ip), q, w(c, iq))
+                                              if w(c, ip).sum() > 0 and w(c, iq).sum() > 0 else np.nan
+                                              for p, ip, q, iq in per_seed[s]]) for s in rs.integers(0, n, n)])
+    return reps
 
 
 N_PAIRS = 10000          # same-person pairs, and as many different-person pairs, per protocol
@@ -1868,7 +2066,7 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     p.add_argument("--prep", required=True, help="the depth and mask shards the views come from")
     p.add_argument("--E", type=int, required=True, choices=CKPTS, help="checkpoint of the triplet networks")
-    for name in ("table", "folds", "reject", "pairs"):
+    for name in ("table", "folds", "reject", "pairs", "ensemble"):
         p = sub.add_parser(name)
         p.add_argument("--out", required=True)
         p.add_argument("--E", type=int, required=True, choices=CKPTS, help="checkpoint of the triplet networks")
@@ -1891,6 +2089,9 @@ def main(argv=None):
         if name == "reject":
             p.add_argument("--folds", action="store_true", help="the two-session fold networks")
             p.add_argument("--diagnose", action="store_true", help="print why rejection works or not")
+            p.add_argument("--ensemble", action="store_true",
+                           help="each complete seed group (SEED_GROUPS) of the triplet network as one network; "
+                                "needs --rule tnorm")
             p.add_argument("--rule", choices=("best", "tnorm", "consistency"), default="best",
                            help="best: the best score; tnorm: each score against the probe's scores with "
                                 "the 22 training people (known strangers); consistency: the share of a "
@@ -1920,7 +2121,8 @@ def main(argv=None):
         train(a)
     else:
         {"pilot": cmd_pilot, "table": cmd_table, "folds": cmd_folds, "reject": cmd_reject,
-         "pairs": cmd_pairs, "view": cmd_view, "casia": cmd_casia, "grid": cmd_grid}[a.cmd](a)
+         "pairs": cmd_pairs, "view": cmd_view, "casia": cmd_casia, "grid": cmd_grid,
+         "ensemble": cmd_ensemble}[a.cmd](a)
 
 
 if __name__ == "__main__":
