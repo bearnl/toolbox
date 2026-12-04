@@ -1316,10 +1316,13 @@ def cmd_table(a):
                              lo=lo, hi=hi, rank5=float(np.mean(r5)), mrr=float(np.mean(rr)),
                              chance=1 / 28, best_constant=best_constant(subj)))
             per[(mod, cond, how, name)] = dict(zip(sorted(files), parts))
+            chosen_main = dict(NAP_CHOSEN)   # the choices reported are the main scoring's, not the refs'
             for _, key, change in refs:  # the same units scored the other way, for the paired contrast
                 o = argparse.Namespace(**{**vars(a), **change})
                 ref_per[key][(mod, cond, how, name)] = {s: ((r == 1).astype(float), su) for s in sorted(files)
                                                         for r, su, _ in [match(load_emb(files[s]), gseq, pseq, o, ex)]}
+            NAP_CHOSEN.clear()
+            NAP_CHOSEN.update(chosen_main)
     print(f"setting: {setting(a)}{' (measurements only)' if a.measure_only else ''}")
     print(f"{'modality':8s} {'input':14s} {'network':22s} {'protocol':14s} units  rank-1 [95% interval]  rank-5   MRR")
     for r in rows:
