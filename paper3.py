@@ -109,6 +109,13 @@ scored at S and compared with the triplet network. table, folds and reject also 
                                 person is never used, the network is unchanged; with
                                 --measure-on full-body (weights learnt on full-body frames);
                                 not for reject
+    --net-weights two-day       the same rule for the network's 256 features (table and
+                                ensemble, main cosine networks): each feature weighted by one
+                                over its spread between a second-session frame and the person's
+                                first-session prototype in the two-session people outside the
+                                probe person's fold, then the cosine of the weighted features
+                                (equal weights give the plain cosine); the network is not
+                                retrained
     --measure-on clip           paper 2's twelve on frames with the whole body in view; its
                                 crown-anchored bands on frames whose crown is in view but whose
                                 feet are cut, each band only where it lies wholly above the
@@ -864,6 +871,25 @@ def two_day_weights(M, ok, subj, seq, session, folds):
     return out
 
 
+def net_two_day_weights(F, subj, seq, Bok, folds):
+    """{fold: feature weights} for --net-weights two-day, the rule of two_day_weights on the
+    network's features: for each fold, each feature's mean squared difference between a
+    second-session frame (rows Bok) and the same person's first-session prototype (the normalised
+    mean, as scores builds it), averaged over the people of the other folds with equal weight; the
+    weight is one over its square root. The fold's own people are never used."""
+    F = F.astype(np.float32)
+    out = {}
+    for f, held in enumerate(folds):
+        v = []
+        for s in sorted({x for g in folds for x in g} - set(held)):
+            A, B = F[(subj == s) & (seq == SEQ_A)], F[(subj == s) & (seq != SEQ_A) & Bok]
+            if len(A) and len(B):
+                q = A.mean(0)
+                v.append(((B - q / max(float(np.linalg.norm(q)), 1e-12)) ** 2).mean(0))
+        out[f] = 1 / np.sqrt(np.maximum(np.mean(v, 0), 1e-12))
+    return out
+
+
 def within_scaled(X, ok, ref, subj):
     """X with NaN where nothing was measured (0.0 is paper 2's mark for a band of 30 points or fewer
     and the ratios built on it; NaN a frame without measurements) or where a value is not valid
@@ -960,9 +986,27 @@ def unit_scores(e, gseq, pseq, a, ex, enrolled=None):
     gsub, grows, pr = e["subject"][g], e["rows"][g], e["rows"][p]
     if tn:                           # the 22 as extra candidates; their columns are split off at the end
         gsub, grows = np.r_[gsub, e["cohort_subject"]], np.r_[grows, e["cohort_rows"]]
+    netw = getattr(a, "net_weights", "equal") == "two-day"
+    if netw:                         # each probe person's frames with feature weights learnt without its fold
+        two28 = sorted(set(e["subject"][e["seq"] != SEQ_A].tolist()))
+        if tn or head_of(e) is not None or len(two28) != 28:
+            sys.exit("error: --net-weights two-day is for the main embeddings of the 28, cosine-scored, without "
+                     "--rule tnorm")
+        nfolds = test_folds(two28)
+        pfold = np.array([{s: f for f, h in enumerate(nfolds) for s in h}[s] for s in e["subject"][p]], dtype=int)
+        Bok = ex.full_body[e["rows"]] if ex is not None and a.full_body else np.ones(len(e["rows"]), bool)
     Ss = []
     for i, F in enumerate(e.get("ens", [e["feats"]])):
-        cands, S = scores(F[g], e["subject"][g], F[p], head_of(e))
+        if netw:
+            S = None
+            for f, w in net_two_day_weights(F, e["subject"], e["seq"], Bok, nfolds).items():
+                Fw = F.astype(np.float32) * w
+                Fw /= np.maximum(np.linalg.norm(Fw, axis=1, keepdims=True), 1e-12)
+                cands, Sf = scores(Fw[g], e["subject"][g], Fw[p][pfold == f])
+                S = np.zeros((int(p.sum()), len(cands)), np.float32) if S is None else S
+                S[pfold == f] = Sf
+        else:
+            cands, S = scores(F[g], e["subject"][g], F[p], head_of(e))
         if tn:                       # the 22 scored apart: the same float32 products as before step 3
             cc, C = scores(e["cohort_ens"][i], e["cohort_subject"], F[p], head_of(e))
             cands, S = np.r_[cands, cc], np.hstack([S, C])
@@ -1062,7 +1106,8 @@ def setting(a):
           if a.measure or a.measure_only else "")
     near = "_nearest" if (a.measure or a.measure_only) and getattr(a, "measure_match", "median") == "nearest" else ""
     two = "_twoday" if (a.measure or a.measure_only) and getattr(a, "measure_weights", "equal") == "two-day" else ""
-    return f"{a.unit}{'_fullbody' if a.full_body else ''}{'_measure' if a.measure else ''}{on}{near}{two}"
+    net = "_nettwoday" if getattr(a, "net_weights", "equal") == "two-day" else ""
+    return f"{a.unit}{'_fullbody' if a.full_body else ''}{'_measure' if a.measure else ''}{on}{near}{two}{net}"
 
 
 def nets(a):
@@ -1185,7 +1230,9 @@ def cmd_table(a):
     refs = ([("nearest minus median", "nearest_minus_median", dict(measure_match="median"))]
             if measured and a.measure_match == "nearest" else []) + \
            ([("two-day weights minus equal", "two_day_minus_equal", dict(measure_weights="equal"))]
-            if measured and a.measure_weights == "two-day" else [])   # each changes one option only
+            if measured and a.measure_weights == "two-day" else []) + \
+           ([("two-day network weights minus equal", "net_two_day_minus_equal", dict(net_weights="equal"))]
+            if a.net_weights == "two-day" else [])                     # each changes one option only
     ref_per = {key: {} for _, key, _ in refs}
     for (mod, cond, how), files in sorted(cells.items()):
         for name, (gseq, pseq) in PROTOCOLS.items():
@@ -2287,6 +2334,11 @@ def main(argv=None):
         p.add_argument("--measure-match", choices=("median", "nearest"), default="median",
                        help="nearest: each probe frame against the mean distance to a candidate's NEAREST_K "
                             "closest enrolment frames instead of their median")
+        if name in ("table", "ensemble"):
+            p.add_argument("--net-weights", choices=("equal", "two-day"), default="equal",
+                           help="two-day: each of the network's features weighted by one over its spread between "
+                                "sessions in the two-session people outside the probe person's fold "
+                                "(net_two_day_weights), then the cosine")
         if name != "reject":     # reject: one split's never-enrolled people would shape the others' weights
             p.add_argument("--measure-weights", choices=("equal", "two-day"), default="equal",
                            help="two-day (with --measure-on full-body): each measurement weighted by one over its "
@@ -2328,6 +2380,9 @@ def main(argv=None):
                      "(--init scratch)")
         train(a)
     else:
+        if getattr(a, "net_weights", "equal") == "two-day" and (a.E_siamese is not None or a.measure_only):
+            sys.exit("error: --net-weights two-day weights the cosine networks' scores: not with --E-siamese (the "
+                     "Siamese head) or --measure-only (no network score)")
         {"pilot": cmd_pilot, "table": cmd_table, "folds": cmd_folds, "reject": cmd_reject,
          "pairs": cmd_pairs, "view": cmd_view, "casia": cmd_casia, "grid": cmd_grid,
          "ensemble": cmd_ensemble, "relief": cmd_relief}[a.cmd](a)

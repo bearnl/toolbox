@@ -463,6 +463,48 @@ def main():
               and set(tw_r) == set(tow_r) == set(eq_t) and ref_ok
               and len(tw["two_day_minus_equal"]) == len(tw["rows"]) == len(tw["nearest_minus_median"])
               and all(r["rank1"] > 0.5 for r in tow["rows"] if r["protocol"] == "cross"))
+        # network features, toy: b first session (0.6, 0.8) and (0.6, -0.8), normalised mean (1, 0) (not
+        # normalised: (0.6, 0)), second (0.6, 0.8) -> (0.16, 0.64); c prototype (0, 1), second (0, 1) and
+        # (0.6, 0.8) -> (0.18, 0.02); fold 0 from b and c: (0.17, 0.33) (frames pooled instead: (0.173, 0.227));
+        # fold 1 from a: prototype (1, 0), second (0.8, 0.6) -> (0.04, 0.36), its second (0, 1) not in Bok
+        Wn = paper3.net_two_day_weights(np.array([[0.6, 0.8], [0.6, -0.8], [0.6, 0.8], [0, 1], [0, 1], [0.6, 0.8],
+                                                  [1, 0], [0.8, 0.6], [0, 1]]), np.array(list("bbbcccaaa")),
+                                        np.array([T, T, Wk, T, Wk, Wk, T, Wk, Wk]), np.arange(9) != 8,
+                                        [["a"], ["b", "c"]])
+        gN, pN, fbN = e["seq"] == T, e["seq"] == Wk, ex.full_body[e["rows"]]
+        Wnet = paper3.net_two_day_weights(e["feats"], e["subject"], e["seq"], np.ones(len(e["rows"]), bool), folds_t)
+        Wfb = paper3.net_two_day_weights(e["feats"], e["subject"], e["seq"], fbN, folds_t)
+
+        def cos_w(w, psel):
+            Fw = e["feats"].astype(np.float32) * w
+            Fw /= np.linalg.norm(Fw, axis=1, keepdims=True)
+            return paper3.scores(Fw[gN], e["subject"][gN], Fw[psel])[1]
+        own_n = []                  # all probe frames, and full-body probes with weights from full-body frames
+        for fb, Wx in ((False, Wnet), (True, Wfb)):
+            o_nw = argparse.Namespace(unit="frame", full_body=fb, measure=False, measure_only=False, measure_on="all",
+                                      net_weights="two-day")
+            Sw, _, psW, _ = paper3.unit_scores(e, T, Wk, o_nw, ex)
+            for f in range(4):
+                fk, ps = np.isin(psW, folds_t[f]), pN & np.isin(e["subject"], folds_t[f]) & (fbN if fb else True)
+                own_n.append(fk.sum() > 0 and np.allclose(Sw[fk], cos_w(Wx[f], ps), atol=1e-5)
+                             and not np.allclose(Sw[fk], cos_w(Wx[(f + 1) % 4], ps), atol=1e-5))
+        own_n.append(not np.allclose(Wfb[0], Wnet[0]))
+        paper3.main(["table", "--out", out, "--E", "2", "--prep", prep, "--measure", "--measure-on", "full-body",
+                     "--measure-match", "nearest", "--measure-weights", "two-day", "--net-weights", "two-day",
+                     "--unit", "window", "--full-body"])
+        tnw = latest("table_E2_window_fullbody_measure_on-fullbody_nearest_twoday_nettwoday")
+        tnw_r = {key(r): r["rank1"] for r in tnw["rows"]}
+        check("--net-weights two-day: one over the root of each feature's mean squared second-session difference "
+              "from the person's first-session prototype, averaged over the people of the other folds (toy: "
+              "1/sqrt(0.17), 1/sqrt(0.33); 5, 1/0.6, with a normalised prototype and a second-session frame "
+              "outside Bok left out); every fold's probes scored with its own weights, not the next fold's, with "
+              "and without --full-body (whose weights come from full-body frames and differ); folds as the "
+              "measurement weights'; the two-day-network-minus-equal contrast is the difference from the table "
+              "with equal network weights, per cell and protocol",
+              np.allclose(Wn[0], 1 / np.sqrt([0.17, 0.33])) and np.allclose(Wn[1], [5, 1 / 0.6]) and all(own_n)
+              and paper3.test_folds(sorted(set(e["subject"][e["seq"] != T].tolist()))) == folds_t
+              and set(tnw_r) == set(tw_r) and len(tnw["net_two_day_minus_equal"]) == len(tnw["rows"])
+              and all(abs(tnw_r[key(c)] - c["diff"] - tw_r[key(c)]) < 1e-9 for c in tnw["net_two_day_minus_equal"]))
         o_net = argparse.Namespace(unit="frame", full_body=False, measure=False, measure_only=False, measure_on="all")
         o_fb = argparse.Namespace(unit="frame", full_body=False, measure=True, measure_only=False, measure_on="full-body")
         Sn, _, _, prow = paper3.unit_scores(e, "Training", "Testing/Walking", o_net, ex)
