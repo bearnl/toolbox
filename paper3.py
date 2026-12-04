@@ -98,10 +98,17 @@ scored at S and compared with the triplet network. table, folds and reject also 
                                 are standardised over the 28 candidates per probe and added,
                                 so no weight is chosen
     --measure-on full-body      the measurements only from frames with the whole body in view
-    --measure-match nearest     each probe frame against the mean distance to a candidate's
-                                NEAREST_K closest enrolment frames instead of their median
                                 (gallery prototypes and probe frames); a probe frame cut by the
                                 image edge keeps the network's score alone
+    --measure-match nearest     each probe frame against the mean distance to a candidate's
+                                NEAREST_K closest enrolment frames instead of their median
+    --measure-weights two-day   each measurement weighted by one over its spread between the two
+                                sessions, learnt from the two-session people outside the probe
+                                person's fold (the 4 folds of 7 of the fold experiment), so a
+                                measurement that changes between days counts less; the probe
+                                person is never used, the network is unchanged; with
+                                --measure-on full-body (weights learnt on full-body frames);
+                                not for reject
     --measure-on clip           paper 2's twelve on frames with the whole body in view; its
                                 crown-anchored bands on frames whose crown is in view but whose
                                 feet are cut, each band only where it lies wholly above the
@@ -814,10 +821,14 @@ class Extra:
             from hiride_fuse import load_metric
             full, have, cols, _ = load_metric(prep, man, "metric")
             M = full[:, cols].astype(np.float64)
-            train22, _ = people(man)
+            train22, test28 = people(man)
             ref = have & np.isin(man["subject"], train22) & (man["seq"] == SEQ_A)
             mu, sd = M[ref].mean(0), M[ref].std(0)
             self.M = (M - mu) / np.where(sd > 0, sd, 1.0)
+            # --measure-weights two-day: column weights per fold of the 28, from the other 21 only
+            self.fold_of = {s: f for f, held in enumerate(test_folds(test28)) for s in held}
+            self.W = two_day_weights(self.M, keep & self.full_body, man["subject"], man["seq"],
+                                     man["session"], test_folds(test28))
             # --measure-on clip: the twelve where the whole body is in view, the crown-anchored
             # bands where the crown is in view, each scaled by the 22's within-person SD
             names = [str(n) for n in np.load(os.path.join(prep, "metric_features.npz"))["names"]]
@@ -831,6 +842,26 @@ class Extra:
             self.M12 = within_scaled(full[:, cols], self.full_body[:, None], ref22, man["subject"])
             self.MC = within_scaled(full[:, shape], crown_valid([names[j] for j in shape], stature, crown),
                                     ref22, man["subject"])
+
+
+def two_day_weights(M, ok, subj, seq, session, folds):
+    """{fold: column weights} for --measure-weights two-day. For each fold, every column's spread
+    between sessions in the people of the other folds: the mean over a person's second-session
+    frames of the squared difference from the median of the same person's first-session frames,
+    averaged over those people with equal weight (rows ok with every column measured). The weight
+    is one over its square root, so the distance becomes a Mahalanobis distance with this diagonal
+    variance and a column that changes between days counts less. The fold's own people, whose
+    probes these weights score, are never used."""
+    fin = ok & np.isfinite(M).all(1)
+    out = {}
+    for f, held in enumerate(folds):
+        v = []
+        for s in sorted({x for g in folds for x in g} - set(held)):
+            A, B = M[fin & (subj == s) & (seq == SEQ_A)], M[fin & (subj == s) & (session == "B")]
+            if len(A) and len(B):
+                v.append(((B - np.median(A, 0)) ** 2).mean(0))
+        out[f] = 1 / np.sqrt(np.maximum(np.mean(v, 0), 1e-12))
+    return out
 
 
 def within_scaled(X, ok, ref, subj):
@@ -942,15 +973,26 @@ def unit_scores(e, gseq, pseq, a, ex, enrolled=None):
     if ex is not None and ex.M is not None and (a.measure or a.measure_only):
         miss = np.nan if tn else 0.0
         k = NEAREST_K if getattr(a, "measure_match", "median") == "nearest" else None
+        two = getattr(a, "measure_weights", "equal") == "two-day"
         if k and a.measure_on == "clip":
             sys.exit("error: --measure-match nearest takes --measure-on all or full-body")
+        if two and a.measure_on != "full-body":
+            sys.exit("error: --measure-weights two-day takes --measure-on full-body (the weights are learnt on "
+                     "full-body frames)")
         if a.measure_on == "clip":   # the twelve with the whole body in view, the crown bands where only the feet
             S2 = np.where(ex.full_body[pr][:, None],   # are cut, one call over every candidate: the same columns
                           clip_scores(ex.M12, grows, gsub, pr, cands, miss),
                           clip_scores(ex.MC, grows, gsub, pr, cands, miss))   # crown cut: missing
         else:
             gm = ex.full_body[grows] if a.measure_on == "full-body" else np.ones(len(grows), bool)
-            S2 = measure_scores(ex.M, grows[gm], gsub[gm], pr, cands, miss, k)
+            if two:                  # each probe person with the weights of its fold (learnt without it)
+                fold = np.array([ex.fold_of[s] for s in e["subject"][p]], dtype=int)
+                S2 = np.zeros((len(pr), len(cands)))
+                for f, w in ex.W.items():
+                    if (fold == f).any():
+                        S2[fold == f] = measure_scores(ex.M * w, grows[gm], gsub[gm], pr[fold == f], cands, miss, k)
+            else:
+                S2 = measure_scores(ex.M, grows[gm], gsub[gm], pr, cands, miss, k)
             if a.measure_on == "full-body":
                 S2[~ex.full_body[pr]] = miss     # a probe frame cut by the image edge: no information
         if tn:
@@ -1019,7 +1061,8 @@ def setting(a):
     on = ({"full-body": "_on-fullbody", "clip": "_on-clip"}.get(a.measure_on, "")
           if a.measure or a.measure_only else "")
     near = "_nearest" if (a.measure or a.measure_only) and getattr(a, "measure_match", "median") == "nearest" else ""
-    return f"{a.unit}{'_fullbody' if a.full_body else ''}{'_measure' if a.measure else ''}{on}{near}"
+    two = "_twoday" if (a.measure or a.measure_only) and getattr(a, "measure_weights", "equal") == "two-day" else ""
+    return f"{a.unit}{'_fullbody' if a.full_body else ''}{'_measure' if a.measure else ''}{on}{near}{two}"
 
 
 def nets(a):
@@ -1137,8 +1180,13 @@ def paired(c, d):
 
 
 def cmd_table(a):
-    ex, cells, rows, per, median_per = extra_for(a), cells_main(a), [], {}, {}
-    nearest = (a.measure or a.measure_only) and a.measure_match == "nearest"
+    ex, cells, rows, per = extra_for(a), cells_main(a), [], {}
+    measured = a.measure or a.measure_only
+    refs = ([("nearest minus median", "nearest_minus_median", dict(measure_match="median"))]
+            if measured and a.measure_match == "nearest" else []) + \
+           ([("two-day weights minus equal", "two_day_minus_equal", dict(measure_weights="equal"))]
+            if measured and a.measure_weights == "two-day" else [])   # each changes one option only
+    ref_per = {key: {} for _, key, _ in refs}
     for (mod, cond, how), files in sorted(cells.items()):
         for name, (gseq, pseq) in PROTOCOLS.items():
             parts, r5, rr, subj = [], [], [], None
@@ -1152,10 +1200,10 @@ def cmd_table(a):
                              lo=lo, hi=hi, rank5=float(np.mean(r5)), mrr=float(np.mean(rr)),
                              chance=1 / 28, best_constant=best_constant(subj)))
             per[(mod, cond, how, name)] = dict(zip(sorted(files), parts))
-            if nearest:                  # the same windows with the median prototype, for the paired contrast
-                med = argparse.Namespace(**dict(vars(a), measure_match="median"))
-                median_per[(mod, cond, how, name)] = {s: ((r == 1).astype(float), su) for s in sorted(files)
-                                                for r, su, _ in [match(load_emb(files[s]), gseq, pseq, med, ex)]}
+            for _, key, change in refs:  # the same units scored the other way, for the paired contrast
+                o = argparse.Namespace(**{**vars(a), **change})
+                ref_per[key][(mod, cond, how, name)] = {s: ((r == 1).astype(float), su) for s in sorted(files)
+                                                        for r, su, _ in [match(load_emb(files[s]), gseq, pseq, o, ex)]}
     print(f"setting: {setting(a)}{' (measurements only)' if a.measure_only else ''}")
     print(f"{'modality':8s} {'input':14s} {'network':22s} {'protocol':14s} units  rank-1 [95% interval]  rank-5   MRR")
     for r in rows:
@@ -1183,16 +1231,18 @@ def cmd_table(a):
                                 diff=diff, lo=lo, hi=hi, per_seed=each))
             print(f"{what}, {mod}, {cond}, {name}: {100 * diff:+.1f} [{100 * lo:+.1f}, "
                   f"{100 * hi:+.1f}]  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
-    near = []                                    # nearest minus median, paired on identical windows and seeds
-    for key, c in sorted(median_per.items()):
-        diff, lo, hi, each, seeds = paired(per[key], c)
-        near.append(dict(modality=key[0], input=key[1], network=key[2], protocol=key[3], seeds=seeds,
-                         diff=diff, lo=lo, hi=hi, per_seed=each))
-        print(f"nearest minus median, {' '.join(key)}: {100 * diff:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}]"
-              f"  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
+    measured_c = {"nearest_minus_median": []}    # paired on identical units and seeds
+    for label, key, _ in refs:
+        measured_c[key] = []
+        for ck, c in sorted(ref_per[key].items()):
+            diff, lo, hi, each, seeds = paired(per[ck], c)
+            measured_c[key].append(dict(modality=ck[0], input=ck[1], network=ck[2], protocol=ck[3], seeds=seeds,
+                                        diff=diff, lo=lo, hi=hi, per_seed=each))
+            print(f"{label}, {' '.join(ck)}: {100 * diff:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}]"
+                  f"  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
     write_result(a.out, f"table_{tag_E(a)}_{setting(a)}{'_only' if a.measure_only else ''}",
                  dict(E=a.E, E_siamese=a.E_siamese, setting=setting(a), measure_only=a.measure_only, rows=rows,
-                      colour_minus_depth=contrasts, pair_minus_triplet=against, nearest_minus_median=near))
+                      colour_minus_depth=contrasts, pair_minus_triplet=against, **measured_c))
 
 
 def person_rates(parts):
@@ -2237,6 +2287,11 @@ def main(argv=None):
         p.add_argument("--measure-match", choices=("median", "nearest"), default="median",
                        help="nearest: each probe frame against the mean distance to a candidate's NEAREST_K "
                             "closest enrolment frames instead of their median")
+        if name != "reject":     # reject: one split's never-enrolled people would shape the others' weights
+            p.add_argument("--measure-weights", choices=("equal", "two-day"), default="equal",
+                           help="two-day (with --measure-on full-body): each measurement weighted by one over its "
+                                "spread between sessions in the two-session people outside the probe person's "
+                                "fold (two_day_weights)")
         if name == "folds":
             p.add_argument("--gallery7", action="store_true", help="only the fold's 7 test people in the gallery")
         if name == "reject":

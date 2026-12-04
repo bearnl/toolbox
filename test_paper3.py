@@ -417,6 +417,52 @@ def main():
               np.allclose(Sk, [[-0.5, -(2 + np.hypot(9, 9)) / 2]])
               and len(nm["rows"]) == len(no["rows"]) > 0 and len(nm["nearest_minus_median"]) == len(nm["rows"])
               and all(r["rank1"] > 0.5 for r in no["rows"] if r["protocol"] == "cross"))
+        for extra in ([], ["--measure-only"]):
+            paper3.main(["table", "--out", out, "--E", "2", "--prep", prep, "--measure" if not extra else extra[0],
+                         "--measure-on", "full-body", "--measure-match", "nearest", "--measure-weights", "two-day",
+                         "--unit", "window", "--full-body"])
+        tw = latest("table_E2_window_fullbody_measure_on-fullbody_nearest_twoday")
+        tow = latest("table_E2_window_fullbody_on-fullbody_nearest_twoday_only")
+        # toy: b first session 0, 0, 3 (median 0, mean 1), second 2, 4 -> 10; c 10 then 11 -> 1; a 0 then 1 -> 1.
+        # Fold 0 (a held out) from b and c with equal weight: 5.5 (the mean instead of the median: 3; frames
+        # pooled instead of people: 7); fold 1 (b, c held out) from a: 1
+        T, Wk = "Training", "Testing/Walking"
+        W1 = paper3.two_day_weights(np.array([[0.0], [0], [3], [2], [4], [10], [11], [0], [1]]), np.ones(9, bool),
+                                    np.array(list("bbbbbccaa")), np.array([T, T, T, Wk, Wk, T, Wk, T, Wk]),
+                                    np.array(list("AAABBABAB")), [["a"], ["b", "c"]])
+        man_t, keep_t = paper3.load_prep(prep)
+        folds_t = paper3.test_folds(paper3.people(man_t)[1])
+        Mp = ex.M.copy()            # fold 0's second session (column 0) and first session (column 1) changed:
+        in0 = np.isin(man_t["subject"], folds_t[0])          # fold 0's weights stay, the other folds' move
+        Mp[in0 & (man_t["session"] == "B"), 0] += 50.0
+        Mp[in0 & (man_t["seq"] == T), 1] += 50.0
+        Wp = paper3.two_day_weights(Mp, keep_t & ex.full_body, man_t["subject"], man_t["seq"], man_t["session"], folds_t)
+        o_two = argparse.Namespace(unit="frame", full_body=False, measure=False, measure_only=True,
+                                   measure_on="full-body", measure_weights="two-day")
+        St, cT, psT, prT = paper3.unit_scores(e, T, Wk, o_two, ex)
+        gT = (e["seq"] == T) & ex.full_body[e["rows"]]
+        own = []                    # every fold's probes with its own weights, not with the next fold's
+        for f in range(4):
+            fk = np.isin(psT, folds_t[f]) & ex.full_body[prT]
+            sc = lambda w: paper3.standardise(paper3.measure_scores(ex.M * w, e["rows"][gT], e["subject"][gT], prT[fk], cT))
+            own.append(fk.sum() > 0 and np.allclose(St[fk], sc(ex.W[f])) and not np.allclose(St[fk], sc(ex.W[(f + 1) % 4])))
+        key = lambda r: (r["modality"], r["input"], r["network"], r["protocol"])
+        eq_t, eq_o = {key(r): r["rank1"] for r in nm["rows"]}, {key(r): r["rank1"] for r in no["rows"]}
+        tw_r, tow_r = {key(r): r["rank1"] for r in tw["rows"]}, {key(r): r["rank1"] for r in tow["rows"]}
+        ref_ok = all(abs(tw_r[key(c)] - c["diff"] - eq_t[key(c)]) < 1e-9 for c in tw["two_day_minus_equal"]) \
+            and all(abs(tow_r[key(c)] - c["diff"] - eq_o[key(c)]) < 1e-9 for c in tow["two_day_minus_equal"])
+        check("--measure-weights two-day: one over the root of the mean squared second-session difference from the "
+              "person's first-session median, averaged over the people of the other folds (1/sqrt(5.5) and 1 in "
+              "the toy); changing fold 0's first or second session leaves fold 0's weights as they were and moves "
+              "the others; every fold's probes scored with its own weights, not the next fold's; the two-day-minus-"
+              "equal contrast is the difference from the equal-weight nearest table, per cell and protocol; "
+              "measurements alone still above 50% across sessions",
+              np.allclose(W1[0], [1 / np.sqrt(5.5)]) and np.allclose(W1[1], [1.0])
+              and set(ex.W) == {0, 1, 2, 3} and np.allclose(Wp[0], ex.W[0])
+              and all(not np.allclose(Wp[f][:2], ex.W[f][:2]) for f in (1, 2, 3)) and all(own)
+              and set(tw_r) == set(tow_r) == set(eq_t) and ref_ok
+              and len(tw["two_day_minus_equal"]) == len(tw["rows"]) == len(tw["nearest_minus_median"])
+              and all(r["rank1"] > 0.5 for r in tow["rows"] if r["protocol"] == "cross"))
         o_net = argparse.Namespace(unit="frame", full_body=False, measure=False, measure_only=False, measure_on="all")
         o_fb = argparse.Namespace(unit="frame", full_body=False, measure=True, measure_only=False, measure_on="full-body")
         Sn, _, _, prow = paper3.unit_scores(e, "Training", "Testing/Walking", o_net, ex)
