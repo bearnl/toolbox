@@ -500,9 +500,10 @@ def main():
               "from the person's normalised first-session prototype, averaged over the people of the other folds "
               "(1/sqrt(0.17), 1/sqrt(0.33); 5, 1/0.6, a second-session frame outside Bok left out)",
               np.allclose(Wn[0], 1 / np.sqrt([0.17, 0.33])) and np.allclose(Wn[1], [5, 1 / 0.6]))
-        check("--net-weights two-day: every fold's probes scored with its own weights (gap below 1e-5), not the next "
-              "fold's (gap above 1e-5), with and without --full-body",
-              all(n > 0 and own < 1e-5 and nxt > 1e-5 for _, _, n, own, nxt in own_n))
+        check("--net-weights two-day: every fold's probes scored with exactly its own weights (gap below 1e-9) and "
+              "not the next fold's (a larger gap: the toy network's features barely vary within a person, so its "
+              "weights are near 1e4 and another fold's move the cosines by about 1e-6), with and without --full-body",
+              all(n > 0 and own < 1e-9 and nxt > own for _, _, n, own, nxt in own_n))
         check("--net-weights two-day: with --full-body the weights come from full-body second-session frames and "
               "differ from all frames'; the folds are the measurement weights'",
               not np.allclose(Wfb[0], Wnet[0])
@@ -511,7 +512,53 @@ def main():
               "equal network weights, per cell and protocol",
               set(tnw_r) == set(tw_r) and len(tnw["net_two_day_minus_equal"]) == len(tnw["rows"])
               and all(abs(tnw_r[key(c)] - c["diff"] - tw_r[key(c)]) < 1e-9 for c in tnw["net_two_day_minus_equal"]))
-        o_net = argparse.Namespace(unit="frame", full_body=False, measure=False, measure_only=False, measure_on="all")
+        # day directions, toy: b (0, 1) -> (2, 1), c (0, 3) -> (4, 3): both shifts along the first axis, so
+        # removing one direction leaves (3, 4) as (0, 1)
+        Vd = paper3.day_directions(np.array([[0.0, 1], [2, 1], [0, 3], [4, 3]]), np.array(list("bbcc")),
+                                   np.array([T, Wk, T, Wk]), np.ones(4, bool), ["b", "c"])
+        F2 = e["feats"].astype(np.float32)          # fold 0's second session changed: fold 0's choice must not move
+        F2[np.isin(e["subject"], folds_t[0]) & (e["seq"] != T)] += 0.3 * np.sin(np.arange(F2.shape[1], dtype=np.float32))
+        window_was, paper3.WINDOW = paper3.WINDOW, 4   # the toy's 8 full-body Walking frames a person: 2 windows
+        V0, r0 = paper3.nap_choice(e["feats"], e, T, Wk, fbN, folds_t, 0)
+        V0b, r0b = paper3.nap_choice(F2, e, T, Wk, fbN, folds_t, 0)
+        V1, _ = paper3.nap_choice(e["feats"], e, T, Wk, fbN, folds_t, 1)
+        V1b, _ = paper3.nap_choice(F2, e, T, Wk, fbN, folds_t, 1)
+        o_np = argparse.Namespace(unit="frame", full_body=True, measure=False, measure_only=False, measure_on="all",
+                                  net_project="two-day")
+        Sp, _, psP, _ = paper3.unit_scores(e, T, Wk, o_np, ex)
+        own_p = []
+        for f in range(4):
+            Vf, rf = paper3.nap_choice(e["feats"], e, T, Wk, fbN, folds_t, f)
+            fk, ps = np.isin(psP, folds_t[f]), pN & np.isin(e["subject"], folds_t[f]) & fbN
+            want_p = paper3.scores(paper3.projected(e["feats"][gN], Vf, rf), e["subject"][gN],
+                                   paper3.projected(e["feats"][ps], Vf, rf))[1]
+            own_p.append(fk.sum() > 0 and rf in paper3.NAP_R and float(np.abs(Sp[fk] - want_p).max()) < 1e-9)
+        print("day directions chosen per fold (windows of 4):", sorted(paper3.NAP_CHOSEN.items()))
+        paper3.WINDOW = window_was
+        paper3.main(["table", "--out", out, "--E", "2", "--prep", prep, "--measure", "--measure-on", "full-body",
+                     "--measure-match", "nearest", "--measure-weights", "two-day", "--net-project", "two-day",
+                     "--unit", "window", "--full-body"])
+        tnp = latest("table_E2_window_fullbody_measure_on-fullbody_nearest_twoday_netproj")
+        tnp_r = {key(r): r["rank1"] for r in tnp["rows"]}
+        try:
+            paper3.main(["table", "--out", out, "--E", "2", "--net-weights", "two-day", "--net-project", "two-day"])
+            both = False
+        except SystemExit:
+            both = True
+        check("--net-project two-day: the day-change directions are the singular vectors of the people's mean "
+              "second-session minus first-session features (toy: the first axis; (3, 4) becomes (0, 1)); fold 0's "
+              "directions and number chosen do not move when fold 0's frames change, fold 1's directions do; every "
+              "fold's probes scored with its own choice; the table's day-directions-removed-minus-none contrast is "
+              "the difference from the table without, per cell and protocol, with the choices listed; not "
+              "together with --net-weights two-day",
+              np.allclose(np.abs(Vd[0]), [1, 0]) and np.allclose(paper3.projected(np.array([[3.0, 4]]), Vd, 1), [[0, 1]])
+              and np.allclose(paper3.projected(np.array([[3.0, 4]]), Vd, 0), [[0.6, 0.8]])
+              and np.array_equal(V0, V0b) and r0 == r0b and not np.allclose(V1, V1b) and all(own_p)
+              and set(tnp_r) == set(tw_r) and len(tnp["net_project_minus_none"]) == len(tnp["rows"])
+              and all(abs(tnp_r[key(c)] - c["diff"] - tw_r[key(c)]) < 1e-9 for c in tnp["net_project_minus_none"])
+              and len(tnp["nap_chosen"]) > 0 and all(c["directions"] in paper3.NAP_R for c in tnp["nap_chosen"])
+              and both)
+        o_net =argparse.Namespace(unit="frame", full_body=False, measure=False, measure_only=False, measure_on="all")
         o_fb = argparse.Namespace(unit="frame", full_body=False, measure=True, measure_only=False, measure_on="full-body")
         Sn, _, _, prow = paper3.unit_scores(e, "Training", "Testing/Walking", o_net, ex)
         Sg = paper3.unit_scores(e, "Training", "Testing/Walking", o_fb, ex)[0]

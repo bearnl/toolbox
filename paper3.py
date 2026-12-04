@@ -116,6 +116,11 @@ scored at S and compared with the triplet network. table, folds and reject also 
                                 probe person's fold, then the cosine of the weighted features
                                 (equal weights give the plain cosine); the network is not
                                 retrained
+    --net-project two-day       instead, remove from the network's features the main directions of
+                                the day change (day_directions), learnt from the two-session
+                                people outside the probe person's fold; how many (NAP_R) is chosen
+                                inside those people (nap_choice), never on the fold's own; then
+                                the cosine; table and ensemble, main cosine networks
     --measure-on clip           paper 2's twelve on frames with the whole body in view; its
                                 crown-anchored bands on frames whose crown is in view but whose
                                 feet are cut, each band only where it lies wholly above the
@@ -210,6 +215,8 @@ POS_MARGIN, NEG_MARGIN = 1 - PAIR_COS - MARGIN / 2, 1 - PAIR_COS + MARGIN / 2
 GAP = 150                          # pilot probes start 150 frame numbers after the gallery
 WINDOW = 25                        # probe frames per decision with --unit window
 NEAREST_K = 5                      # enrolment frames per candidate with --measure-match nearest
+NAP_R = (0, 1, 2, 3, 4, 5, 6, 8, 10)   # day-change directions --net-project two-day chooses among
+NAP_CHOSEN = {}                    # (fold, directions chosen): count, printed by table
 N_BOOT = 20000
 SEQ_A, SEQ_STILL, SEQ_WALK = "Training", "Testing/Still", "Testing/Walking"
 NET = "imagenet"                   # the initialisation of the trained networks
@@ -890,6 +897,55 @@ def net_two_day_weights(F, subj, seq, Bok, folds):
     return out
 
 
+def day_directions(F, subj, seq, Bok, people):
+    """Rows: the directions of the day change of the network's features, strongest first: the right
+    singular vectors of each person's mean second-session feature (rows Bok) minus mean first-session
+    feature, not centred, so a shift shared by everyone counts."""
+    F = F.astype(np.float32)
+    shifts = [F[(subj == s) & (seq != SEQ_A) & Bok].mean(0) - F[(subj == s) & (seq == SEQ_A)].mean(0)
+              for s in people if ((subj == s) & (seq != SEQ_A) & Bok).any() and ((subj == s) & (seq == SEQ_A)).any()]
+    return np.linalg.svd(np.stack(shifts), full_matrices=False)[2]
+
+
+def projected(F, V, r):
+    """F without its components along the first r rows of V, each row L2-normalised again."""
+    X = F.astype(np.float32)
+    if r:
+        X = X - (X @ V[:r].T) @ V[:r]
+    return X / np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-12)
+
+
+def window_rank1(S, cands, psub, pfr):
+    """Share of the windows of WINDOW consecutive probe frames (per person, in frame order, an
+    incomplete last window dropped) whose mean score is highest for the true person."""
+    ok = []
+    for s in np.unique(psub):
+        idx = np.where(psub == s)[0]
+        idx = idx[np.argsort(pfr[idx], kind="stable")]
+        ok += [cands[S[idx[i:i + WINDOW]].mean(0).argmax()] == s for i in range(0, len(idx) - WINDOW + 1, WINDOW)]
+    return float(np.mean(ok)) if ok else 0.0
+
+
+def nap_choice(F, e, gseq, pseq, Bok, folds, f):
+    """(directions, how many to remove) for the probes of fold f under --net-project two-day, from the
+    other folds only. Each other fold in turn has its probe frames (pseq, rows Bok) identified among
+    the other folds' people (their gseq frames) by windows of WINDOW frames, after removing r
+    directions learnt from the remaining two folds; r is the one of NAP_R with the best mean window
+    rank-1 (the smallest on a tie). The directions are then learnt from all the other folds."""
+    inner = [k for k in range(len(folds)) if k != f]
+    people = [s for k in inner for s in folds[k]]
+    subj, seq = e["subject"], e["seq"]
+    g = (seq == gseq) & np.isin(subj, people)
+    score = np.zeros(len(NAP_R))
+    for t in inner:
+        V = day_directions(F, subj, seq, Bok, [s for k in inner if k != t for s in folds[k]])
+        p = (seq == pseq) & Bok & np.isin(subj, folds[t])
+        for i, r in enumerate(NAP_R):
+            cands, S = scores(projected(F[g], V, r), subj[g], projected(F[p], V, r))
+            score[i] += window_rank1(S, cands, subj[p], e["frame"][p])
+    return day_directions(F, subj, seq, Bok, people), NAP_R[int(np.argmax(score))]
+
+
 def within_scaled(X, ok, ref, subj):
     """X with NaN where nothing was measured (0.0 is paper 2's mark for a band of 30 points or fewer
     and the ratios built on it; NaN a frame without measurements) or where a value is not valid
@@ -987,11 +1043,12 @@ def unit_scores(e, gseq, pseq, a, ex, enrolled=None):
     if tn:                           # the 22 as extra candidates; their columns are split off at the end
         gsub, grows = np.r_[gsub, e["cohort_subject"]], np.r_[grows, e["cohort_rows"]]
     netw = getattr(a, "net_weights", "equal") == "two-day"
-    if netw:                         # each probe person's frames with feature weights learnt without its fold
+    netp = getattr(a, "net_project", "none") == "two-day"
+    if netw or netp:                 # each probe person's frames with features adjusted without its fold
         two28 = sorted(set(e["subject"][e["seq"] != SEQ_A].tolist()))
-        if tn or head_of(e) is not None or len(two28) != 28:
-            sys.exit("error: --net-weights two-day is for the main embeddings of the 28, cosine-scored, without "
-                     "--rule tnorm")
+        if tn or head_of(e) is not None or len(two28) != 28 or (netw and netp):
+            sys.exit("error: --net-weights two-day and --net-project two-day are for the main embeddings of the "
+                     "28, cosine-scored, without --rule tnorm, one at a time")
         nfolds = test_folds(two28)
         pfold = np.array([{s: f for f, h in enumerate(nfolds) for s in h}[s] for s in e["subject"][p]], dtype=int)
         Bok = ex.full_body[e["rows"]] if ex is not None and a.full_body else np.ones(len(e["rows"]), bool)
@@ -1003,6 +1060,14 @@ def unit_scores(e, gseq, pseq, a, ex, enrolled=None):
                 Fw = F.astype(np.float32) * w
                 Fw /= np.maximum(np.linalg.norm(Fw, axis=1, keepdims=True), 1e-12)
                 cands, Sf = scores(Fw[g], e["subject"][g], Fw[p][pfold == f])
+                S = np.zeros((int(p.sum()), len(cands)), np.float32) if S is None else S
+                S[pfold == f] = Sf
+        elif netp:
+            S = None
+            for f in range(len(nfolds)):
+                V, r = nap_choice(F, e, gseq, pseq, Bok, nfolds, f)
+                NAP_CHOSEN[(f, r)] = NAP_CHOSEN.get((f, r), 0) + 1
+                cands, Sf = scores(projected(F[g], V, r), e["subject"][g], projected(F[p][pfold == f], V, r))
                 S = np.zeros((int(p.sum()), len(cands)), np.float32) if S is None else S
                 S[pfold == f] = Sf
         else:
@@ -1106,7 +1171,8 @@ def setting(a):
           if a.measure or a.measure_only else "")
     near = "_nearest" if (a.measure or a.measure_only) and getattr(a, "measure_match", "median") == "nearest" else ""
     two = "_twoday" if (a.measure or a.measure_only) and getattr(a, "measure_weights", "equal") == "two-day" else ""
-    net = "_nettwoday" if getattr(a, "net_weights", "equal") == "two-day" else ""
+    net = ("_nettwoday" if getattr(a, "net_weights", "equal") == "two-day" else "") + \
+          ("_netproj" if getattr(a, "net_project", "none") == "two-day" else "")
     return f"{a.unit}{'_fullbody' if a.full_body else ''}{'_measure' if a.measure else ''}{on}{near}{two}{net}"
 
 
@@ -1227,12 +1293,15 @@ def paired(c, d):
 def cmd_table(a):
     ex, cells, rows, per = extra_for(a), cells_main(a), [], {}
     measured = a.measure or a.measure_only
+    NAP_CHOSEN.clear()
     refs = ([("nearest minus median", "nearest_minus_median", dict(measure_match="median"))]
             if measured and a.measure_match == "nearest" else []) + \
            ([("two-day weights minus equal", "two_day_minus_equal", dict(measure_weights="equal"))]
             if measured and a.measure_weights == "two-day" else []) + \
            ([("two-day network weights minus equal", "net_two_day_minus_equal", dict(net_weights="equal"))]
-            if a.net_weights == "two-day" else [])                     # each changes one option only
+            if a.net_weights == "two-day" else []) + \
+           ([("day directions removed minus none", "net_project_minus_none", dict(net_project="none"))]
+            if a.net_project == "two-day" else [])                     # each changes one option only
     ref_per = {key: {} for _, key, _ in refs}
     for (mod, cond, how), files in sorted(cells.items()):
         for name, (gseq, pseq) in PROTOCOLS.items():
@@ -1287,9 +1356,13 @@ def cmd_table(a):
                                         diff=diff, lo=lo, hi=hi, per_seed=each))
             print(f"{label}, {' '.join(ck)}: {100 * diff:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}]"
                   f"  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
+    chosen = [dict(fold=f, directions=r, times=n) for (f, r), n in sorted(NAP_CHOSEN.items())]
+    if chosen:                                   # --net-project two-day: what the folds' own choice gave
+        print("day directions removed, chosen per fold over every cell, protocol and seed (fold: directions x times): "
+              + "; ".join(f"{c['fold']}: {c['directions']} x{c['times']}" for c in chosen))
     write_result(a.out, f"table_{tag_E(a)}_{setting(a)}{'_only' if a.measure_only else ''}",
                  dict(E=a.E, E_siamese=a.E_siamese, setting=setting(a), measure_only=a.measure_only, rows=rows,
-                      colour_minus_depth=contrasts, pair_minus_triplet=against, **measured_c))
+                      colour_minus_depth=contrasts, pair_minus_triplet=against, nap_chosen=chosen, **measured_c))
 
 
 def person_rates(parts):
@@ -2339,6 +2412,10 @@ def main(argv=None):
                            help="two-day: each of the network's features weighted by one over its spread between "
                                 "sessions in the two-session people outside the probe person's fold "
                                 "(net_two_day_weights), then the cosine")
+            p.add_argument("--net-project", choices=("none", "two-day"), default="none",
+                           help="two-day: remove the main day-change directions of the network's features, learnt "
+                                "from the two-session people outside the probe person's fold, how many chosen "
+                                "inside those people (nap_choice), then the cosine")
         if name != "reject":     # reject: one split's never-enrolled people would shape the others' weights
             p.add_argument("--measure-weights", choices=("equal", "two-day"), default="equal",
                            help="two-day (with --measure-on full-body): each measurement weighted by one over its "
@@ -2380,9 +2457,10 @@ def main(argv=None):
                      "(--init scratch)")
         train(a)
     else:
-        if getattr(a, "net_weights", "equal") == "two-day" and (a.E_siamese is not None or a.measure_only):
-            sys.exit("error: --net-weights two-day weights the cosine networks' scores: not with --E-siamese (the "
-                     "Siamese head) or --measure-only (no network score)")
+        nw, npj = getattr(a, "net_weights", "equal") == "two-day", getattr(a, "net_project", "none") == "two-day"
+        if (nw or npj) and (a.E_siamese is not None or a.measure_only or (nw and npj)):
+            sys.exit("error: --net-weights two-day and --net-project two-day change the cosine networks' scores: "
+                     "one at a time, not with --E-siamese (the Siamese head) or --measure-only (no network score)")
         {"pilot": cmd_pilot, "table": cmd_table, "folds": cmd_folds, "reject": cmd_reject,
          "pairs": cmd_pairs, "view": cmd_view, "casia": cmd_casia, "grid": cmd_grid,
          "ensemble": cmd_ensemble, "relief": cmd_relief}[a.cmd](a)
