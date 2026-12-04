@@ -1137,7 +1137,7 @@ def paired(c, d):
 
 
 def cmd_table(a):
-    ex, cells, rows, per, base = extra_for(a), cells_main(a), [], {}, {}
+    ex, cells, rows, per, median_per = extra_for(a), cells_main(a), [], {}, {}
     nearest = (a.measure or a.measure_only) and a.measure_match == "nearest"
     for (mod, cond, how), files in sorted(cells.items()):
         for name, (gseq, pseq) in PROTOCOLS.items():
@@ -1154,7 +1154,7 @@ def cmd_table(a):
             per[(mod, cond, how, name)] = dict(zip(sorted(files), parts))
             if nearest:                  # the same windows with the median prototype, for the paired contrast
                 med = argparse.Namespace(**dict(vars(a), measure_match="median"))
-                base[(mod, cond, how, name)] = {s: ((r == 1).astype(float), su) for s in sorted(files)
+                median_per[(mod, cond, how, name)] = {s: ((r == 1).astype(float), su) for s in sorted(files)
                                                 for r, su, _ in [match(load_emb(files[s]), gseq, pseq, med, ex)]}
     print(f"setting: {setting(a)}{' (measurements only)' if a.measure_only else ''}")
     print(f"{'modality':8s} {'input':14s} {'network':22s} {'protocol':14s} units  rank-1 [95% interval]  rank-5   MRR")
@@ -1184,7 +1184,7 @@ def cmd_table(a):
             print(f"{what}, {mod}, {cond}, {name}: {100 * diff:+.1f} [{100 * lo:+.1f}, "
                   f"{100 * hi:+.1f}]  per seed " + " ".join(f"{100 * v:+.1f}" for v in each))
     near = []                                    # nearest minus median, paired on identical windows and seeds
-    for key, c in sorted(base.items()):
+    for key, c in sorted(median_per.items()):
         diff, lo, hi, each, seeds = paired(per[key], c)
         near.append(dict(modality=key[0], input=key[1], network=key[2], protocol=key[3], seeds=seeds,
                          diff=diff, lo=lo, hi=hi, per_seed=each))
