@@ -939,6 +939,21 @@ def main():
               and all(abs(c["diff"]) < 0.02 for c in vw["contrasts"])
               and os.path.exists(os.path.join(out, "view_width.npz")))
 
+        paper3.main(["relief", "--out", out, "--prep", prep, "--E", "2", "--no-mixed"])
+        rl = latest("relief_E2")
+        by = {(r["version"], r["protocol"], r["unit"]): r for r in rl["rows"]}
+        check("relief: both saved depth networks reproduce their embeddings; 3 versions x 4 protocols x 2 units, "
+              "the edited ones with a contrast; the relief spans part of the input; agreement of the depth "
+              "network with the silhouette network (seed 0) and with its other seed",
+              rl["seeds"] == [0, 1] and min(rl["reproduced_cosine_min"]) > 0.999 and len(rl["rows"]) == 24
+              and all(("minus_as_trained" in r) == (r["version"] != "as trained") for r in rl["rows"])
+              and all(0 <= r["rank1"][1] <= r["rank1"][0] <= r["rank1"][2] <= 1 for r in rl["rows"])
+              and 0 <= rl["input"]["relief_p1_p99_in_input_units"] < 1
+              and abs(rl["moves"]["as trained"]["cosine_to_as_trained"] - 1) < 1e-4
+              and sorted({g["pair"] for g in rl["agreement"]}) == ["depth~depth", "depth~silhouette"]
+              and all(0 <= g["frame"] <= 1 and 0 <= g["recording"] <= 1 for g in rl["agreement"])
+              and by["as trained", "cross", "frame"]["rank1"][0] >= 0)
+
         import io
         import tarfile
         import zipfile

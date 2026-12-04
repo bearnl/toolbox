@@ -2020,6 +2020,117 @@ def run_lines(group, net):
     return [f"{l} --net {net}" for l in L if net == "triplet" or "--epochs 0" not in l]
 
 
+def calls(F, subj, seq, gseq, pseq):
+    """(candidates, best candidate per probe frame, probe people, best candidate per probe
+    recording) under the cosine."""
+    g, p = seq == gseq, seq == pseq
+    cands, S = scores(F[g], subj[g], F[p])
+    who = np.unique(subj[p])
+    return cands, S.argmax(1), who, np.stack([S[subj[p] == c].mean(0) for c in who]).argmax(1)
+
+
+def cmd_relief(a):
+    """Does the trained depth network on the normalised person use the depth inside the outline?
+    Its saved networks at --E embed the 28 test people's frames (every --every-th) three ways: as
+    trained; with every person pixel of valid depth set to the person's median depth (the relief
+    removed, the sensor's dropouts inside the outline kept); and with the whole outline at the
+    median depth (the silhouette at the body's level). Reported per protocol: rank-1 per frame and
+    per recording, the edited minus as trained, and how far the embeddings move (cosine to the
+    frame as trained, beside the cosine of a frame to its own recording's mean). Also how much of
+    the input the relief spans, and how often the depth network and the silhouette network
+    (sil_scaled) name the same person, beside two seeds of the depth network."""
+    import types
+    import tensorflow as tf
+    from hiride_train import open_shards
+    a.E_siamese = None
+    cells = cells_main(a)
+    dep, sil = cells.get(("depth", "scale_removed", NET), {}), cells.get(("depth", "sil_scaled", NET), {})
+    wpath = lambda f: f.replace(os.sep + "emb_", os.sep + "w_").replace(".npz", ".weights.h5")
+    seeds = [s for s in sorted(dep) if os.path.exists(wpath(dep[s]))][:a.seeds]
+    if not seeds:
+        sys.exit(f"error: no saved depth scale_removed network at E{a.E}")
+    if a.mixed:
+        tf.keras.mixed_precision.set_global_policy("mixed_float16")
+    man, _ = load_prep(a.prep)
+    e0 = load_emb(dep[seeds[0]])
+    k = np.arange(0, len(e0["rows"]), a.every)
+    rows, subj, seq = e0["rows"][k], e0["subject"][k].astype(str), e0["seq"][k].astype(str)
+    shards = open_shards(a.prep, "depth")
+    img = lambda c: load_images(shards, None, man, rows, types.SimpleNamespace(modality="depth", condition=c),
+                                dtype=np.float16)
+    X, M = img("scale_removed"), img("sil_scaled") > -0.999          # the outline as scale_removed cuts it
+    valid = M & (X > -0.999)                                          # depth 0 (a dropout) stays at -1
+    versions = {"as trained": X, "relief removed": np.where(valid, 0, X).astype(np.float16),
+                "silhouette at body level": np.where(M, 0, -1).astype(np.float16)}
+    ext = [3000 * float(np.subtract(*np.percentile(x[v], [99, 1]))) for x, v in zip(X[..., 0], valid[..., 0])]
+    hole = [1 - v.sum() / max(m.sum(), 1) for v, m in zip(valid[..., 0], M[..., 0])]
+    out = dict(E=a.E, seeds=seeds, every=a.every, frames=len(rows), input=dict(
+        outline_step=1.0, relief_p1_p99_mm_median=float(np.median(ext)),
+        relief_p1_p99_in_input_units=float(np.median(ext)) / 3000, dropout_share_inside_outline=float(np.mean(hole))),
+        rows=[], moves={})
+    print(f"input: outline step 1.0; relief p1-p99 {np.median(ext):.0f} mm = {np.median(ext) / 3000:.3f} input units "
+          f"(median frame); dropouts {100 * np.mean(hole):.1f}% of the outline")
+    ok = {(v, p, u): [] for v in versions for p in PROTOCOLS for u in ("frame", "recording")}
+    moves = {v: [] for v in versions}
+    for s in seeds:
+        model, _, _ = build(1, X.shape[1], len(people(man)[0]), pretrained=False, net="triplet")
+        model.load_weights(wpath(dep[s]))
+        F = {v: embed(match_features(model), x) for v, x in versions.items()}
+        saved = load_emb(dep[s])["feats"][k].astype(np.float32)
+        out.setdefault("reproduced_cosine_min", []).append(float((F["as trained"] * saved).sum(1).min()))
+        for v in versions:
+            own = np.zeros(len(rows))
+            for (p, q) in {(x, y) for x, y in zip(subj, seq)}:
+                i = (subj == p) & (seq == q)
+                c = F["as trained"][i].mean(0)
+                own[i] = F["as trained"][i] @ (c / np.linalg.norm(c))
+            moves[v].append([float((F[v] * F["as trained"]).sum(1).mean()), float(own.mean())])
+            for name, (gq, pq) in PROTOCOLS.items():
+                cands, cf, who, cr = calls(F[v], subj, seq, gq, pq)
+                psub = subj[seq == pq]
+                ok[v, name, "frame"].append((cands[cf] == psub, psub))
+                ok[v, name, "recording"].append((cands[cr] == who, who))
+        tf.keras.backend.clear_session()
+    for (v, name, u), parts in ok.items():
+        people_, R = person_rates(parts)
+        row = dict(version=v, protocol=name, unit=u, rank1=people_seeds_interval(R))
+        if v != "as trained":
+            row["minus_as_trained"] = people_seeds_interval(R - person_rates(ok["as trained", name, u])[1])
+        out["rows"].append(row)
+        print(f"  {v:26s} {name:14s} {u:9s} rank-1 {100 * row['rank1'][0]:5.1f} [{100 * row['rank1'][1]:5.1f}, "
+              f"{100 * row['rank1'][2]:5.1f}]" + (f"  minus as trained {100 * row['minus_as_trained'][0]:+5.1f} "
+                                                   f"[{100 * row['minus_as_trained'][1]:+5.1f}, {100 * row['minus_as_trained'][2]:+5.1f}]"
+                                                   if "minus_as_trained" in row else ""))
+    for v, m in moves.items():
+        out["moves"][v] = dict(cosine_to_as_trained=float(np.mean([x[0] for x in m])),
+                               cosine_to_own_recording_mean=float(np.mean([x[1] for x in m])))
+        print(f"  {v:26s} cosine to the frame as trained {out['moves'][v]['cosine_to_as_trained']:.3f} "
+              f"(a frame to its own recording's mean {out['moves'][v]['cosine_to_own_recording_mean']:.3f})")
+    pairs = [("depth~silhouette", dep[s], sil[s]) for s in seeds if s in sil]
+    pairs += [("depth~depth", dep[s], dep[t]) for s, t in zip(seeds, seeds[1:] + seeds[:1]) if s != t]
+    agree = {}
+    for kind, f1, f2 in pairs:
+        e1, e2 = load_emb(f1), load_emb(f2)
+        if not np.array_equal(e1["rows"], e2["rows"]):
+            sys.exit(f"error: {f1} and {f2} embed different frames")
+        for name, (gq, pq) in PROTOCOLS.items():
+            sj, sq = e1["subject"].astype(str), e1["seq"].astype(str)
+            c1 = calls(e1["feats"].astype(np.float32), sj, sq, gq, pq)
+            c2 = calls(e2["feats"].astype(np.float32), sj, sq, gq, pq)
+            truth = sj[sq == pq]
+            wrong = (c1[0][c1[1]] != truth) & (c2[0][c2[1]] != truth)
+            agree.setdefault((kind, name), []).append(
+                [float(np.mean(c1[1] == c2[1])), float(np.mean(c1[1][wrong] == c2[1][wrong])) if wrong.any() else np.nan,
+                 float(np.mean(c1[3] == c2[3]))])
+    out["agreement"] = []
+    for (kind, name), v in agree.items():
+        m = np.nanmean(np.array(v, float), 0)
+        out["agreement"].append(dict(pair=kind, protocol=name, frame=m[0], frame_both_wrong=m[1], recording=m[2], n=len(v)))
+        print(f"  same call {kind:17s} {name:14s} frame {100 * m[0]:5.1f}%  when both wrong {100 * m[1]:5.1f}%  "
+              f"recording {100 * m[2]:5.1f}%  ({len(v)} pairs)")
+    write_result(a.out, f"relief_E{a.E}", out)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2066,6 +2177,13 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     p.add_argument("--prep", required=True, help="the depth and mask shards the views come from")
     p.add_argument("--E", type=int, required=True, choices=CKPTS, help="checkpoint of the triplet networks")
+    p = sub.add_parser("relief", help="does the depth network use the depth inside the outline")
+    p.add_argument("--out", required=True)
+    p.add_argument("--prep", required=True, help="the depth and mask shards")
+    p.add_argument("--E", type=int, required=True, choices=CKPTS, help="checkpoint of the triplet networks")
+    p.add_argument("--seeds", type=int, default=5, help="how many saved depth networks")
+    p.add_argument("--every", type=int, default=1, help="every n-th frame of the 28")
+    p.add_argument("--no-mixed", dest="mixed", action="store_false", help="float32 (for CPU tests)")
     for name in ("table", "folds", "reject", "pairs", "ensemble"):
         p = sub.add_parser(name)
         p.add_argument("--out", required=True)
@@ -2122,7 +2240,7 @@ def main(argv=None):
     else:
         {"pilot": cmd_pilot, "table": cmd_table, "folds": cmd_folds, "reject": cmd_reject,
          "pairs": cmd_pairs, "view": cmd_view, "casia": cmd_casia, "grid": cmd_grid,
-         "ensemble": cmd_ensemble}[a.cmd](a)
+         "ensemble": cmd_ensemble, "relief": cmd_relief}[a.cmd](a)
 
 
 if __name__ == "__main__":
