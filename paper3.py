@@ -2060,8 +2060,9 @@ def cmd_relief(a):
                                 dtype=np.float16)
     X, M = img("scale_removed"), img("sil_scaled") > -0.999          # the outline as scale_removed cuts it
     valid = M & (X > -0.999)                                          # depth 0 (a dropout) stays at -1
-    versions = {"as trained": X, "relief removed": np.where(valid, 0, X).astype(np.float16),
-                "silhouette at body level": np.where(M, 0, -1).astype(np.float16)}
+    zero, off = np.float16(0), np.float16(-1)
+    versions = {"as trained": X, "relief removed": np.where(valid, zero, X),
+                "silhouette at body level": np.where(M, zero, off)}
     ext = [3000 * float(np.subtract(*np.percentile(x[v], [99, 1]))) for x, v in zip(X[..., 0], valid[..., 0])]
     hole = [1 - v.sum() / max(m.sum(), 1) for v, m in zip(valid[..., 0], M[..., 0])]
     out = dict(E=a.E, seeds=seeds, every=a.every, frames=len(rows), input=dict(
