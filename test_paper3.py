@@ -490,7 +490,10 @@ def main():
                                          for k in own0)
         k23 = fpw_of[(2, 3)]
         paper3.main(["winpairs", "--out", out, "--E", "2", "--prep", prep])
-        wp = latest("winpairs_E2")
+        wp = latest("winpairs_E2_w4")
+        paper3.main(["winpairs", "--out", out, "--E", "2", "--prep", prep, "--window", "3"])
+        wp3 = latest("winpairs_E2_w3")
+        w3 = len(paper3.window_blocks(e, fbE, Wk, two28_t, 3)[1])
         wkey = lambda r: (r["modality"], r["input"], r["network"], r["protocol"], r["scoring"])
         wrows = {wkey(r): r for r in wp["rows"]}
         wcells = {k[:3] for k in wrows}
@@ -502,6 +505,8 @@ def main():
             code_is_mean=bool(np.allclose(Wc[0], m0.mean(0) / np.linalg.norm(m0.mean(0)), atol=1e-5)),
             reference_without_own_folds=bool(own0_ok and k23.any() and not np.allclose(dZ[k23], 0)),
             rows=len(wrows) == len(wcells) * 4 * 5 and len(wcells) > 0,
+            window_option=wp3["window"] == 3 and w3 > len(wb)
+            and any(r["probe_windows"] == w3 for r in wp3["rows"] if r["protocol"] == "cross"),
             ranges=all(0 <= r["lo"] <= r["hi"] <= 1 and 0 <= r["auroc"] <= 1 and r["tar_far10"] >= r["tar_far1"]
                        for r in wp["rows"]),
             added=len(added) == len(wcells) * 4
@@ -922,6 +927,29 @@ def main():
               == sorted(["arm two minus arm one", "arm two22 minus arm two", "arm two22 minus arm one"] * 2)
               and all(np.array_equal(x, y) for x, y in zip(q1, q2)) and len(q1[0]) == 7
               and set(q1[0]) == set(paper3.test_folds(paper3.people(man)[1])[1]))
+        paper3.main(["winpairs", "--out", out, "--E", "2", "--prep", prep, "--folds"])
+        wf = latest("winpairs_E2_w4_folds")
+        exf = paper3.Extra(prep, True)
+        hand = []                    # arm one, seed 0, across sessions: each fold network on its own 7, by hand
+        for k in range(4):
+            ef = paper3.load_emb(os.path.join(out, f"emb_fold{k}_one_depth_scale_removed_random_s0_e2.npz"))
+            okf = exf.full_body[ef["rows"]]
+            sv = sorted(set(ef["subject"][ef["seq"] != "Training"].tolist()))
+            g_s, g_b = paper3.window_blocks(ef, okf, "Training", sv)
+            p_s, p_b = paper3.window_blocks(ef, okf, "Testing/Walking", sv)
+            Sf = paper3.window_codes(ef["feats"], g_b) @ paper3.window_codes(ef["feats"], p_b).T
+            sm = g_s[:, None] == p_s[None, :]
+            hand.append((paper3.auroc(Sf[sm], Sf[~sm]), set(sv) == set(paper3.test_folds(paper3.people(man)[1])[k])))
+        r1 = [r for r in wf["rows"] if r["input"] == "scale_removed, arm one" and r["protocol"] == "cross"]
+        check("window against window with the fold networks: arms one, two and two22 x 4 protocols, the three arm "
+              "contrasts per protocol, AUROC in [0, 1]; arm one's seed-0 AUROC across sessions is the mean over its "
+              "4 fold networks of the window pairs among each fold's own 7 people",
+              sorted((r["input"], r["protocol"]) for r in wf["rows"])
+              == sorted((f"scale_removed, arm {arm}", p) for arm in ("one", "two", "two22") for p in paper3.PROTOCOLS)
+              and len(wf["contrasts"]) == 3 * 4
+              and all(0 <= r["lo"] <= r["hi"] <= 1 and 0 <= r["auroc"] <= 1 for r in wf["rows"])
+              and len(r1) == 1 and all(h[1] for h in hand)
+              and abs(r1[0]["auroc_per_seed"][0] - np.mean([h[0] for h in hand])) < 1e-9)
         for line in ("depth --condition scale_removed --seed 0", "depth --condition scale_removed --seed 1",
                      "rgb --condition scale_removed --seed 0"):
             train(prep, out, f"--kind main --modality {line} --cohort --cohort-e 2")

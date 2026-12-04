@@ -2030,18 +2030,19 @@ WIN_SCORINGS = ("network", "measurements", "network + measurements",
                 "measurements, two-day weights", "network + measurements, two-day weights")
 
 
-def window_blocks(e, ok, seq, people):
-    """The windows of one recording, cut as unit_scores cuts its probe units: WINDOW consecutive
-    frames (rows ok, in frame order) of each person in people. (subject of each window, the windows
-    as index arrays into e)."""
+def window_blocks(e, ok, seq, people, n=None):
+    """The windows of one recording, cut as unit_scores cuts its probe units: n (WINDOW)
+    consecutive frames (rows ok, in frame order) of each person in people. (subject of each
+    window, the windows as index arrays into e)."""
+    n = n or WINDOW
     subj, blocks = [], []
     p = np.where((e["seq"] == seq) & ok & np.isin(e["subject"], people))[0]
     for s in np.unique(e["subject"][p]):
         idx = p[e["subject"][p] == s]
         idx = idx[np.argsort(e["frame"][idx], kind="stable")]
-        for i in range(0, len(idx) - WINDOW + 1, WINDOW):
+        for i in range(0, len(idx) - n + 1, n):
             subj.append(s)
-            blocks.append(idx[i:i + WINDOW])
+            blocks.append(idx[i:i + n])
     return np.array(subj), blocks
 
 
@@ -2124,8 +2125,12 @@ def cmd_winpairs(a):
     people. Reported per cell, protocol and scoring: AUROC with a 95% interval resampling people
     and seeds (boot_auroc, N_WIN_BOOT), the equal error rate, and the share of same-person pairs
     accepted at 1% and 10% false accepts; paired AUROC contrasts on identical pairs and draws:
-    measurements added, two-day weights against equal, and each network against triplet."""
+    measurements added, two-day weights against equal, and each network against triplet. --window
+    sets the frames per window; --folds scores the fold networks (winpairs_folds)."""
     ex = Extra(a.prep, True)
+    n = a.window or WINDOW
+    if a.folds:
+        return winpairs_folds(a, ex, n)
     cells = {k: v for k, v in cells_main(a).items() if k[2] in nets(a)}
     rows, reps_of, cache = [], {}, {}
     for (mod, cond, how), files in sorted(cells.items()):
@@ -2137,8 +2142,8 @@ def cmd_winpairs(a):
                 two28 = sorted(set(e["subject"][e["seq"] != SEQ_A].tolist()))
                 people = np.array(two28)
                 fold = {s: f for f, h in enumerate(test_folds(two28)) for s in h}
-                gs, gb = window_blocks(e, ok, gseq, two28)
-                ps, pb = window_blocks(e, ok, pseq, two28)
+                gs, gb = window_blocks(e, ok, gseq, two28, n)
+                ps, pb = window_blocks(e, ok, pseq, two28, n)
                 fg, fp = np.array([fold[s] for s in gs]), np.array([fold[s] for s in ps])
                 same = gs[:, None] == ps[None, :]
                 if tuple(two28) not in cache:
@@ -2184,7 +2189,7 @@ def cmd_winpairs(a):
             contrasts.append(dict(contrast=what, modality=mod, input=cond, network=how, protocol=name,
                                   scoring=sc, diff=this - ref_a, lo=float(np.nanpercentile(d, 2.5)),
                                   hi=float(np.nanpercentile(d, 97.5))))
-    print(f"window against window: {WINDOW} consecutive full-body frames on each side, every pair of the 28, "
+    print(f"window against window: {n} consecutive full-body frames on each side, every pair of the 28, "
           "scores standardised by the different-person pairs of the people outside the pair's two folds")
     print(f"{'modality':8s} {'input':15s} {'network':20s} {'protocol':14s} {'scoring':40s} windows  "
           "AUROC [95% interval]   EER    accepted at 1% / 10% false accepts")
@@ -2195,8 +2200,73 @@ def cmd_winpairs(a):
     for c in contrasts:
         print(f"{c['contrast']}, AUROC, {c['modality']} {c['input']} {c['network']}, {c['protocol']}, {c['scoring']}: "
               f"{c['diff']:+.3f} [{c['lo']:+.3f}, {c['hi']:+.3f}]")
-    write_result(a.out, f"winpairs_{tag_E(a)}", dict(E=a.E, E_siamese=a.E_siamese, window=WINDOW,
-                                                     rows=rows, contrasts=contrasts))
+    write_result(a.out, f"winpairs_{tag_E(a)}_w{n}", dict(E=a.E, E_siamese=a.E_siamese, window=n,
+                                                          rows=rows, contrasts=contrasts))
+
+
+def winpairs_folds(a, ex, n):
+    """winpairs --folds: the fold networks of arms one, two and two22 (normalised person), each on
+    the window pairs of its own fold's 7 people, whom it never saw, by the network's cosine alone
+    (one network's pairs share one scale, so nothing is standardised). AUROC, EER and the accepted
+    shares are averaged over the 4 fold networks and then the seeds; the interval resamples the
+    28 people and the seeds; the arms are compared on identical pairs and draws."""
+    rows, reps_of = [], {}
+    for (mod, cond, how), files in sorted(fold_cells(a, FOLD_ARMS).items()):
+        for name, (gseq, pseq) in PROTOCOLS.items():
+            per, pts = [], []
+            for seed in sorted(files):
+                got, everyone = [], set()
+                for path in files[seed]:
+                    e = load_emb(path)
+                    ok = ex.full_body[e["rows"]]
+                    seven = sorted(set(e["subject"][e["seq"] != SEQ_A].tolist()))
+                    everyone |= set(seven)
+                    gs, gb = window_blocks(e, ok, gseq, seven, n)
+                    ps, pb = window_blocks(e, ok, pseq, seven, n)
+                    got.append((gs, ps, window_codes(e["feats"], gb) @ window_codes(e["feats"], pb).T))
+                people = np.array(sorted(everyone))
+                nets_, pt = [], []
+                for gs, ps, S in got:
+                    same = gs[:, None] == ps[None, :]
+                    I, J = np.broadcast_arrays(np.searchsorted(people, gs)[:, None],
+                                               np.searchsorted(people, ps)[None, :])
+                    pos, neg = S[same], S[~same]
+                    nets_.append((pos, I[same], neg, np.stack([I[~same], J[~same]], 1)))
+                    pt.append((auroc(pos, neg), eer(pos, neg), *(tar_at(pos, neg, f) for f in FARS)))
+                per.append(nets_)
+                pts.append(np.mean(pt, 0))
+            reps = boot_auroc(per, len(people), N_WIN_BOOT)
+            reps_of[(mod, cond, how, name)] = (reps, sorted(files))
+            m = np.mean(pts, 0)
+            rows.append(dict(modality=mod, input=cond, network=how, protocol=name, scoring="network",
+                             seeds=sorted(files), people=len(people), auroc=float(m[0]),
+                             lo=float(np.percentile(reps, 2.5)), hi=float(np.percentile(reps, 97.5)),
+                             auroc_per_seed=[float(p[0]) for p in pts], eer=float(m[1]),
+                             **{f"tar_far{round(100 * f)}": float(v) for f, v in zip(FARS, m[2:])}))
+    contrasts = []
+    auc = {(r["modality"], r["input"], r["network"], r["protocol"]): r["auroc"] for r in rows}
+    for (mod, cond, how, name), (reps, seeds) in sorted(reps_of.items()):
+        arm = cond.rsplit(" ", 1)[1]
+        for x, y in (("two", "one"), ("two22", "two"), ("two22", "one")):
+            other = (mod, f"scale_removed, arm {y}", how, name)
+            if arm != x or other not in reps_of or reps_of[other][1] != seeds:
+                continue
+            d = reps - reps_of[other][0]
+            contrasts.append(dict(contrast=f"arm {x} minus arm {y}", modality=mod, network=how, protocol=name,
+                                  diff=auc[(mod, cond, how, name)] - auc[other],
+                                  lo=float(np.nanpercentile(d, 2.5)), hi=float(np.nanpercentile(d, 97.5))))
+    print(f"window against window, fold networks: {n} consecutive full-body frames on each side, the pairs of "
+          "each fold network's own 7 people, the network's cosine")
+    for r in rows:
+        print(f"{r['modality']:8s} {r['input']:26s} {r['network']:10s} {r['protocol']:14s} {r['auroc']:.3f} "
+              f"[{r['lo']:.3f}, {r['hi']:.3f}]  EER {100 * r['eer']:5.1f}%  accepted at 1% / 10% false accepts "
+              f"{100 * r['tar_far1']:5.1f}% / {100 * r['tar_far10']:5.1f}%  per seed "
+              + " ".join(f"{v:.3f}" for v in r["auroc_per_seed"]))
+    for c in contrasts:
+        print(f"{c['contrast']}, AUROC, {c['modality']} {c['network']}, {c['protocol']}: {c['diff']:+.3f} "
+              f"[{c['lo']:+.3f}, {c['hi']:+.3f}]")
+    write_result(a.out, f"winpairs_{tag_E(a)}_w{n}_folds", dict(E=a.E, window=n, folds=True, rows=rows,
+                                                                 contrasts=contrasts))
 
 
 # ----------------------------------------------------------------------------- view
@@ -2626,6 +2696,8 @@ def main(argv=None):
     p.add_argument("--E-siamese", type=int, choices=CKPTS,
                    help="checkpoint of the other networks; without it they are not scored")
     p.add_argument("--prep", required=True, help="the full-body frames and the body measurements")
+    p.add_argument("--window", type=int, help="frames per window (default WINDOW)")
+    p.add_argument("--folds", action="store_true", help="the fold networks of arms one, two and two22")
     a = ap.parse_args(argv)
     if a.cmd == "runs":
         print("\n".join(run_lines(a.group, a.net)))
