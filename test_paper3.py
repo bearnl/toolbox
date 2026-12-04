@@ -491,9 +491,9 @@ def main():
         k23 = fpw_of[(2, 3)]
         paper3.main(["winpairs", "--out", out, "--E", "2", "--prep", prep])
         wp = latest("winpairs_E2_w4")
-        paper3.main(["winpairs", "--out", out, "--E", "2", "--prep", prep, "--window", "3"])
-        wp3 = latest("winpairs_E2_w3")
-        w3 = len(paper3.window_blocks(e, fbE, Wk, two28_t, 3)[1])
+        paper3.main(["winpairs", "--out", out, "--E", "2", "--prep", prep, "--window", "2"])
+        wp3 = latest("winpairs_E2_w2")
+        w3 = len(paper3.window_blocks(e, fbE, Wk, two28_t, 2)[1])
         wkey = lambda r: (r["modality"], r["input"], r["network"], r["protocol"], r["scoring"])
         wrows = {wkey(r): r for r in wp["rows"]}
         wcells = {k[:3] for k in wrows}
@@ -505,7 +505,7 @@ def main():
             code_is_mean=bool(np.allclose(Wc[0], m0.mean(0) / np.linalg.norm(m0.mean(0)), atol=1e-5)),
             reference_without_own_folds=bool(own0_ok and k23.any() and not np.allclose(dZ[k23], 0)),
             rows=len(wrows) == len(wcells) * 4 * 5 and len(wcells) > 0,
-            window_option=wp3["window"] == 3 and w3 > len(wb)
+            window_option=wp3["window"] == 2 and w3 > len(wb)
             and any(r["probe_windows"] == w3 for r in wp3["rows"] if r["protocol"] == "cross"),
             ranges=all(0 <= r["lo"] <= r["hi"] <= 1 and 0 <= r["auroc"] <= 1 and r["tar_far10"] >= r["tar_far1"]
                        for r in wp["rows"]),
