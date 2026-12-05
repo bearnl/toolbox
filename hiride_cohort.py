@@ -80,7 +80,8 @@ def main():
 
     hdr = (f"{'K':>4s}{'chance':>9s}{'draws':>7s}{'cnn frame':>11s}{'metric frame':>14s}"
            f"{'cnn @W':>9s}{'metric @W':>12s}{'geo @W':>9s}{'x chance':>10s}"
-           f"{'spread @W':>11s}{'cnn retrain':>13s}{'geo retrain @W':>16s}")
+           f"{'spread @W':>11s}{'cnn retrain':>13s}{'met(rt-draws)@W':>17s}"
+           f"{'geo retrain @W':>16s}")
     print(f"\n{args.policy}  {args.modality}  {args.arch}  {args.condition}"
           f"{'  [full-body gated]' if args.full_body else ''}"
           f"   W={args.window} frames/decision\n")
@@ -91,7 +92,7 @@ def main():
                             cohorts=Ks, draws=args.draws)}
     for K in Ks:
         per = {k: [] for k in ("cnn_f", "met_f", "cnn_w", "met_w", "geo_w", "cnn_rt",
-                               "geo_rt_w")}
+                               "met_rt_draws_w", "met_rt_frames_w", "geo_rt_w")}
         for d in range(args.draws):
             accs = {k: [] for k in per}
             for meta, cm_path in cells:
@@ -213,6 +214,10 @@ def main():
                     pg_rt /= np.clip(pg_rt.sum(1, keepdims=True), 1e-12, None)
                     accs["geo_rt_w"].append(
                         win_acc(pg_rt, goldK[okr], rec[okr], frame[okr]))
+                    accs["met_rt_frames_w"].append(
+                        win_acc(pm[okr], goldK[okr], rec[okr], frame[okr]))
+            if accs["geo_rt_w"] and accs["met_w"]:
+                accs["met_rt_draws_w"] = list(accs["met_w"])
             for k in per:
                 if accs[k]:
                     per[k].append(float(np.mean(accs[k])))
@@ -226,6 +231,7 @@ def main():
               f"{m['geo_w']:>8.2f}%{m['geo_w'] * K / 100:>9.1f}x"
               f"{spread:>10.1f}pp"
               + (f"{m['cnn_rt']:>11.2f}% " if 'cnn_rt' in m else f"{'--':>13s}")
+              + (f"{m['met_rt_draws_w']:>15.2f}% " if 'met_rt_draws_w' in m else f"{'--':>17s}")
               + (f"{m['geo_rt_w']:>14.2f}% " if 'geo_rt_w' in m else f"{'--':>16s}"))
         report[str(K)] = dict(mean=m, spread_geo_w=spread,
                               draws={k: v for k, v in per.items()})

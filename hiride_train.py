@@ -92,8 +92,8 @@ def spatial_head(x, n_classes, head):
     raise ValueError(head)
 
 
-def attach_aux(L, inp, x, aux_dim):
-    """Concatenate an auxiliary scalar vector to the pooled image features.
+def attach_aux(L, inp, x, aux_dim, aux_mode="linear"):
+    """Fuse an auxiliary scalar vector with the pooled image features.
 
     WHY THIS EXISTS. What survives a session change is METRIC: millimetres of
     stature, width, thickness. Recovering millimetres from a depth image means
@@ -105,23 +105,48 @@ def attach_aux(L, inp, x, aux_dim):
     R4 where this CNN reaches 18.40 % on identical frames, using arithmetic and
     no training data at all.
 
-    So hand the network the term it cannot compute and see whether it uses it.
-    The prediction that makes this a test rather than a tweak: distance should
-    HELP the conditions that preserve apparent size (`person`,
-    `person_centred`) and do almost NOTHING for `sil_scaled`, which normalises
-    size away by construction and therefore has no metric content left for
-    distance to unlock. If it lifts everything equally, the story is wrong and
-    distance is acting as a recording-identity shortcut instead.
+    `aux_mode="linear"` (the legacy default) concatenates a ReLU embedding of
+    `aux` directly before the linear softmax head, which can only shift class
+    logits additively and cannot represent a multiplicative `extent * dist` or
+    frame-dependent gating interaction. `aux_mode="film"` applies FiLM
+    modulation `x * (1 + gamma(aux)) + beta(aux)` followed by a joint hidden
+    layer `Dense(256, relu) -> Dropout(0.3)` before the softmax classifier.
     """
     if not aux_dim:
         return inp, x
     aux = L.Input(shape=(aux_dim,), name="aux", dtype="float32")
-    a = L.Dense(32, activation="relu")(aux)
-    a = L.Dropout(0.2)(a)
-    return [inp, aux], L.Concatenate()([x, a])
+    if aux_mode == "linear":
+        a = L.Dense(32, activation="relu")(aux)
+        a = L.Dropout(0.2)(a)
+        return [inp, aux], L.Concatenate()([x, a])
+    if aux_mode == "film":
+        feat_dim = int(x.shape[-1])
+        h_aux = L.Dense(64, activation="relu", name="aux_hidden")(aux)
+        gamma = L.Dense(
+            feat_dim,
+            kernel_initializer=tf.keras.initializers.RandomNormal(stddev=0.05),
+            bias_initializer="zeros",
+            name="film_gamma",
+        )(h_aux)
+        beta = L.Dense(
+            feat_dim,
+            kernel_initializer="zeros",
+            bias_initializer="zeros",
+            name="film_beta",
+        )(h_aux)
+        one_plus_gamma = L.Lambda(lambda g: tf.cast(1.0, g.dtype) + g,
+                                  name="film_scale")(gamma)
+        mod = L.Add(name="film_mod")(
+            [L.Multiply(name="film_mul")([x, one_plus_gamma]), beta]
+        )
+        joint = L.Concatenate(name="film_joint")([mod, h_aux])
+        joint = L.Dense(256, activation="relu", name="aux_joint_dense")(joint)
+        joint = L.Dropout(0.3, name="aux_joint_drop")(joint)
+        return [inp, aux], joint
+    raise ValueError(f"unknown aux_mode: {aux_mode}")
 
 
-def build_alexnet(input_shape, n_classes, head="gap", aux_dim=0):
+def build_alexnet(input_shape, n_classes, head="gap", aux_dim=0, aux_mode="linear"):
     """The 2023 architecture with its two structural defects repaired.
 
     2023 did Conv(activation='relu') -> BatchNorm -> Activation('relu'), i.e.
@@ -152,17 +177,19 @@ def build_alexnet(input_shape, n_classes, head="gap", aux_dim=0):
     # incoherent -- the channel change is 23,232 of 58,524,466 params (0.0397%).
     x = spatial_head(x, n_classes, head)
     x = L.Dropout(0.5)(x)
-    inputs, x = attach_aux(L, inp, x, aux_dim)
+    inputs, x = attach_aux(L, inp, x, aux_dim, aux_mode=aux_mode)
     out = L.Dense(n_classes, activation="softmax", dtype="float32")(x)
     return tf.keras.Model(inputs, out, name=f"alexnet_{head}")
 
 
-def build_convnext(input_shape, n_classes, pretrained=True, head="gap", aux_dim=0):
+def build_convnext(input_shape, n_classes, pretrained=True, head="gap", aux_dim=0,
+                   aux_mode="linear"):
     """ConvNeXt-Tiny with an honest 1-channel stem when the input is depth.
 
     ImageNet weights are a FIXED CONTROL here, applied to both modalities.
     A 1-channel stem is obtained by channel-averaging the pretrained stem
-    kernel, which preserves the response scale.
+    kernel (yielding 1/3 of the 3-channel linear filter scale before the stem
+    LayerNormalization; kept as-is for parity across runs).
     """
     ch = input_shape[-1]
     # include_preprocessing=False everywhere. Keras' ConvNeXt prepends an
@@ -218,7 +245,7 @@ def build_convnext(input_shape, n_classes, pretrained=True, head="gap", aux_dim=
                                           name="imagenet_norm_from_pm1")(x)
     x = spatial_head(base(x), n_classes, head)
     x = tf.keras.layers.Dropout(0.3)(x)
-    inputs, x = attach_aux(tf.keras.layers, inp, x, aux_dim)
+    inputs, x = attach_aux(tf.keras.layers, inp, x, aux_dim, aux_mode=aux_mode)
     out = tf.keras.layers.Dense(n_classes, activation="softmax", dtype="float32")(x)
     return tf.keras.Model(inputs, out, name="convnext_tiny")
 
@@ -230,7 +257,7 @@ def build_convnext(input_shape, n_classes, pretrained=True, head="gap", aux_dim=
 CELL_FIELDS = ("policy", "modality", "arch", "init", "condition", "seed", "guard",
                "permuted", "bits", "depth_slab_mm", "frames", "encoding", "erode",
                "head", "eligibility", "ref_eligibility", "augment", "test_fuse",
-               "aux", "cohort", "cohort_seed", "mask_source")
+               "aux", "aux_mode", "cohort", "cohort_seed", "mask_source")
 
 
 def _axis(rec, field):
@@ -269,6 +296,9 @@ def run_tag(m):
             + (f"_ref{m['ref_eligibility']}"
                if m.get("ref_eligibility", "match") != "match" else "")
             + (f"_aux{m['aux']}" if m.get("aux", "none") != "none" else "")
+            + (f"_{m['aux_mode']}"
+               if m.get("aux", "none") != "none" and m.get("aux_mode", "linear") != "linear"
+               else "")
             + (f"_k{m['cohort']}d{m['cohort_seed']}" if m.get("cohort") else "")
             + (f"_m{m['mask_source']}" if m.get("mask_source", "user") != "user" else ""))
 
@@ -392,33 +422,48 @@ def depth_to_normals(depth01, mask, baseline_px=NORMAL_BASELINE_PX):
 
     Derivatives of depth are scale-free, so they sidestep the contrast problem
     entirely -- but they AMPLIFY noise, which is why the baseline is a parameter
-    and why this is worth pairing with --frames. Points are unprojected with the
-    Kinect v1 intrinsics (scaled to the shard size) so the normals are true
-    surface orientations rather than image gradients.
+    and why this is worth pairing with --frames. Points are unprojected with
+    separate Kinect v1 intrinsics (scaled to the SxS shard grid from 640x480)
+    so the normals are true 3D surface orientations rather than image gradients.
+    Finite differences are strictly masked so both endpoints and the centre
+    pixel must be valid foreground (mask > 0 and z > 0), preventing z=0
+    silhouette rim corruption.
     """
-    S = depth01.shape[0]
-    z = depth01[..., 0] * DEPTH_CLIP_MM                      # back to mm
-    f = FX_640 * S / 640.0
-    u = (np.arange(S) - S / 2.0)[None, :]
-    v = (np.arange(S) - S / 2.0)[:, None]
-    X, Y, Z = u * z / f, v * z / f, z
+    H, W = depth01.shape[:2]
+    z = depth01[..., 0].astype(np.float32) * DEPTH_CLIP_MM     # back to mm
+    fx = FX_640 * W / 640.0
+    fy = FY_640 * H / 480.0
+    u = (np.arange(W, dtype=np.float32) - W / 2.0)[None, :]
+    v = (np.arange(H, dtype=np.float32) - H / 2.0)[:, None]
+    X, Y, Z = u * z / fx, v * z / fy, z
     d = int(max(1, baseline_px))
+    fg = (mask > 0) & (z > 0)
+    valid_x = np.zeros((H, W), dtype=bool)
+    valid_y = np.zeros((H, W), dtype=bool)
+
     def dif(A, axis):
         out = np.zeros_like(A)
-        if axis == 1:
+        if axis == 1 and 2 * d < W:
             out[:, d:-d] = A[:, 2 * d:] - A[:, :-2 * d]
-        else:
+        elif axis == 0 and 2 * d < H:
             out[d:-d, :] = A[2 * d:, :] - A[:-2 * d, :]
         return out
+
+    if 2 * d < W:
+        valid_x[:, d:-d] = fg[:, 2 * d:] & fg[:, :-2 * d]
+    if 2 * d < H:
+        valid_y[d:-d, :] = fg[2 * d:, :] & fg[:-2 * d, :]
+    valid = fg & valid_x & valid_y
+
     ax = np.stack([dif(X, 1), dif(Y, 1), dif(Z, 1)], -1)
     ay = np.stack([dif(X, 0), dif(Y, 0), dif(Z, 0)], -1)
     n = np.cross(ax, ay)
     ln = np.linalg.norm(n, axis=-1, keepdims=True)
-    n = np.where(ln > 1e-6, n / np.maximum(ln, 1e-6), 0.0)
-    if n[..., 2].sum() < 0:                                  # face the camera
-        n = -n
-    valid = (mask > 0) & (z > 0)
-    return (n * valid[..., None]).astype(np.float32)          # already in [-1,1]
+    good = valid & (ln[..., 0] > 1e-6)
+    n = np.where(good[..., None], n / np.maximum(ln, 1e-6), 0.0)
+    if good.any() and n[..., 2][good].sum() < 0:             # face the camera
+        n = np.where(good[..., None], -n, 0.0)
+    return np.clip(n, -1.0, 1.0).astype(np.float32)          # already in [-1,1]
 
 
 def apply_mask_condition(img, mask, condition, fill, slab_mm=DEPTH_CLIP_MM,
@@ -622,7 +667,8 @@ def load_split_arrays(shards, idx, modality, condition, bits=16, plates=None,
                     f"{tag}_mask.npy. The in-house corpus has no userMap and no usable "
                     f"slab foreground (see hiride_inhouse_probe.py), so it supports "
                     f"--condition full only.")
-            out[j] = img
+            out[j] = (depth_to_normals(img, img[..., 0] > 0, normal_baseline)
+                      if encoding == "normals" else img)
             continue
         m = np.asarray(masks[tag][pos])
         if condition == "bg_plate":
@@ -653,22 +699,33 @@ def load_split_arrays(shards, idx, modality, condition, bits=16, plates=None,
                 plate = np.where(ok, plate, med)
             out[j] = np.where(m[..., None] > 0, plate, img).astype(np.float32)
         else:
-            edited = apply_mask_condition(img, m, condition, 0.0, slab_mm=slab_mm,
-                                          erode=erode)
             if encoding == "normals":
-                keep_m = erode_mask(m, erode) if condition == "interior_only" else (m > 0)
-                out[j] = depth_to_normals(edited, keep_m, normal_baseline)
-            elif encoding == "depth_sil":
-                sil = apply_mask_condition(img, m, "sil_scaled", 0.0, slab_mm=slab_mm,
-                                           erode=erode)
-                out[j] = np.concatenate([edited, sil], axis=-1)
+                # Compute surface normals on raw un-rescaled depth BEFORE any
+                # scale_remove crop/rescale, then transform the 3-channel
+                # normal map alongside the mask so mask and normals stay aligned.
+                keep_m = (erode_mask(m, erode) if condition == "interior_only"
+                          else (img[..., 0] > 0) if condition == "full"
+                          else (m > 0))
+                nrm = depth_to_normals(img, keep_m, normal_baseline)
+                out[j] = np.clip(
+                    apply_mask_condition(nrm, m, condition, 0.0, slab_mm=slab_mm,
+                                         erode=erode),
+                    -1.0, 1.0)
             else:
-                out[j] = edited
-    # IN-PLACE. `out * 2.0 - 1.0` allocates a second full-size array, doubling
-    # peak memory: an RGB R0 split is 13,335 x 256 x 256 x 3 x 4 B = 10.5 GB, so
-    # the copy pushed the job past --mem and 10 array cells died OUT_OF_MEMORY.
-    out *= 2.0
-    out -= 1.0
+                edited = apply_mask_condition(img, m, condition, 0.0, slab_mm=slab_mm,
+                                              erode=erode)
+                if encoding == "depth_sil":
+                    sil = apply_mask_condition(img, m, "sil_scaled", 0.0, slab_mm=slab_mm,
+                                               erode=erode)
+                    out[j] = np.concatenate([edited, sil], axis=-1)
+                else:
+                    out[j] = edited
+    if encoding != "normals":
+        # IN-PLACE. `out * 2.0 - 1.0` allocates a second full-size array, doubling
+        # peak memory: an RGB R0 split is 13,335 x 256 x 256 x 3 x 4 B = 10.5 GB, so
+        # the copy pushed the job past --mem and 10 array cells died OUT_OF_MEMORY.
+        out *= 2.0
+        out -= 1.0
     return out                                   # to [-1, 1], both modalities
 
 
@@ -891,6 +948,12 @@ def main():
                          "frame-dependent combination. Frames lacking metric "
                          "features get the train mean (= 0 after z-scoring), "
                          "so the frame set is again UNCHANGED.")
+    ap.add_argument("--aux-mode", choices=("linear", "film"), default="linear",
+                    help="how --aux fuses with pooled CNN features: 'linear' "
+                         "(legacy default) concatenates a ReLU embedding before "
+                         "the linear softmax head; 'film' applies FiLM "
+                         "x * (1 + gamma(aux)) + beta(aux) modulation plus a "
+                         "joint Dense(256, relu) -> Dropout(0.3) hidden layer.")
     ap.add_argument("--mask-source", choices=("user", "rgbseg"), default="user",
                     help="which person mask the mask conditions cut with. "
                          "`user` = the shipped userMap: depth-derived, so "
@@ -1005,6 +1068,7 @@ def main():
                      encoding=args.depth_encoding, erode=args.erode, head=args.head,
                      eligibility=args.eligibility, ref_eligibility=args.ref_eligibility,
                      augment=args.augment, test_fuse=args.test_fuse, aux=args.aux,
+                     aux_mode=(args.aux_mode if args.aux != "none" else "linear"),
                      cohort=args.cohort, cohort_seed=args.cohort_seed,
                      mask_source=args.mask_source)
         existing = os.path.join(args.out, f"results_{run_tag(probe)}.json")
@@ -1106,11 +1170,13 @@ def main():
               f"test {miss_te}/{len(te)} rows at the train mean")
 
     shape = Xtr.shape[1:]
-    model = (build_alexnet(shape, len(classes), args.head, aux_dim=aux_dim)
+    aux_mode = args.aux_mode if args.aux != "none" else "linear"
+    model = (build_alexnet(shape, len(classes), args.head, aux_dim=aux_dim,
+                           aux_mode=aux_mode)
              if args.arch == "alexnet"
              else build_convnext(shape, len(classes), pretrained=(args.init == "imagenet"),
                                  aux_dim=aux_dim,
-                                 head=args.head))
+                                 head=args.head, aux_mode=aux_mode))
     # Optimiser parity: identical settings for every architecture. 2023 gave
     # ViT clipvalue=0.1 and AlexNet none, confounding the architecture contrast.
     model.compile(optimizer=tf.keras.optimizers.Adam(learning_rate=args.lr),
@@ -1120,6 +1186,7 @@ def main():
     # fit()/predict() here: the Sequence owns both.
     train_seq = ArrayBatches(Xtr, y[tr], args.batch_size, shuffle=True, seed=args.seed,
                              A=Atr,
+                             fill=(0.0 if args.depth_encoding == "normals" else -1.0),
                              augment=args.augment)
     val_seq = ArrayBatches(Xva, y[va], args.batch_size, A=Ava)
     test_seq = ArrayBatches(Xte, None, args.batch_size, A=Ate)
@@ -1215,8 +1282,8 @@ def main():
         depth_clip_mm=DEPTH_CLIP_MM, bits=args.bits, depth_slab_mm=args.depth_slab_mm,
         frames=args.frames, encoding=args.depth_encoding, erode=args.erode, head=args.head,
         eligibility=args.eligibility, ref_eligibility=args.ref_eligibility,
-        aux=args.aux, cohort=args.cohort, cohort_seed=args.cohort_seed,
-        mask_source=args.mask_source,
+        aux=args.aux, aux_mode=aux_mode, cohort=args.cohort,
+        cohort_seed=args.cohort_seed, mask_source=args.mask_source,
         cross_val_guard=(args.cross_val_guard
                          if args.policy.startswith(("R3", "R4")) else None),
         augment=args.augment, **fused, **tracklet,

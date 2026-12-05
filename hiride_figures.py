@@ -396,8 +396,10 @@ def fig_range(rp, out):
     test = rp["splits"].get("test", [])
     train = rp["splits"].get("train", [])
     for split, style, name in ((test, "-", "test set"), (train, "--", "training set")):
-        clip = [None if b.get("bot_touch") is None
-                else 100 * max(b["bot_touch"], b.get("top_touch") or 0) for b in split]
+        clip = [None if b.get("either_touch") is None and b.get("bot_touch") is None
+                else 100 * (b["either_touch"] if b.get("either_touch") is not None
+                            else max(b["bot_touch"], b.get("top_touch") or 0))
+                for b in split]
         xs = [c for c, v in zip(centres, clip) if v is not None]
         vv = [v for v in clip if v is not None]
         ax2.plot(xs, vv, style, color="#999999", lw=1.0,

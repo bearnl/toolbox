@@ -149,6 +149,7 @@ def main():
                 dict(bin=[float(edges[k]), float(edges[k + 1])], n=int((b == k).sum()),
                      top_touch=float(top[idx[b == k]].mean()) if (b == k).any() else None,
                      bot_touch=float(bot[idx[b == k]].mean()) if (b == k).any() else None,
+                     either_touch=float((top | bot)[idx[b == k]].mean()) if (b == k).any() else None,
                      bbox_h=float(bbox_h[idx[b == k]].mean()) if (b == k).any() else None,
                      bbox_w=float(bbox_w[idx[b == k]].mean()) if (b == k).any() else None,
                      person_px=float(npx[idx[b == k]].mean()) if (b == k).any() else None,

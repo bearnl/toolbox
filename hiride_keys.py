@@ -20,8 +20,8 @@ here in the same commit.
 # "default, omit from the key". Anything not listed here is metadata.
 AXES = dict(bits=16, frames=1, encoding="raw", head="gap", augment=0, test_fuse=1,
             erode=2, depth_slab_mm=6000.0, init=None, eligibility="cues",
-            ref_eligibility="match", aux="none", cohort=0, cohort_seed=0,
-            mask_source="user")
+            ref_eligibility="match", aux="none", aux_mode="linear", cohort=0,
+            cohort_seed=0, mask_source="user")
 
 
 def arch_key(r):
@@ -41,6 +41,8 @@ def arch_key(r):
     # an auxiliary input changes the MODEL, so it belongs on the arch side
     if r.get("aux", "none") != "none":
         arch += f"/aux{r['aux']}"
+        if r.get("aux_mode", "linear") != "linear":
+            arch += f"_{r['aux_mode']}"
     return arch
 
 
